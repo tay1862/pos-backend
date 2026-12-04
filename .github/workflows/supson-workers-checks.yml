@@ -1,0 +1,26 @@
+name: Supson Workers staging checks
+on:
+  push:
+    branches: ["work/supson-workers-staging"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun test
+      - run: bash scripts/pilot-v2-acceptance.sh worker
+      - run: bunx wrangler@4.129.0 deploy --dry-run
+        env:
+          WRANGLER_SEND_METRICS: "false"

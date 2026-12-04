@@ -21,6 +21,7 @@ let inviteToken=receivedInvite.token;
 receivedInvite.token=null;
 let inviteView=inviteToken?'new':receivedInvite.error?'invalid':null;
 let activatedEmail='';
+let edgeIdentity=null;
 let inviteLink='';
 let staffData=null;
 const app=document.querySelector('#app');
@@ -74,15 +75,16 @@ function permittedTab(id){
  if(id==='ready')return can('kitchen.serve');
  return can('payments.create','tickets.close','catalog.manage');
 }
-function brandHeader(){return `<header class="top">${brand()}<div class="top-actions">${state.demo?'<span class="tag warn">DEMO</span>':''}${state.user?`<span class="who">${esc(state.user.name||state.user.email)}</span><button class="icon-btn" data-action="settings" aria-label="ຕັ້ງຄ່າ">${icon('wifi')}</button>`:''}</div></header>`;}
+function brandHeader(){return `<header class="top">${brand()}<div class="top-actions">${state.demo?'<span class="tag warn">DEMO</span>':edgeIdentity?'<span class="tag warn">STAGING</span>':''}${state.user?`<span class="who">${esc(state.user.name||state.user.email)}</span><button class="icon-btn" data-action="settings" aria-label="ຕັ້ງຄ່າ">${icon('wifi')}</button>`:''}</div></header>`;}
 function authPage(){
  return `<div class="shell">${brandHeader()}<main id="content" class="login-grid">
   <section class="card login-art"><img src="./icon.svg" alt=""><span class="eyebrow">KANGHAN VALLEY</span><h1>ຮ້ານຍິ້ມໄດ້</h1><p>ຮັບອໍເດີ, ຈັດຄົວ, ຄິດເງິນໃນບ່ອນດຽວ</p></section>
   <form class="card login-form" data-form="login"><span class="eyebrow">STAFF SIGN IN</span><h2>ເຂົ້າລະບົບ</h2>
   ${err(state.err)}<div class="banner error" data-form-error role="alert" hidden></div>
-  <label>ອີເມວ<input name="email" type="email" autocomplete="username" required placeholder="name@example.com" value="${esc(activatedEmail)}"></label>
-  <label>ລະຫັດຜ່ານ<input name="password" type="password" autocomplete="current-password" minlength="8" required></label>
+  ${edgeIdentity?`<p>Cloudflare Access: <strong>${esc(edgeIdentity.email)}</strong></p>`:`<label>ອີເມວ<input name="email" type="email" autocomplete="username" required placeholder="name@example.com" value="${esc(activatedEmail)}"></label>
+  <label>ລະຫັດຜ່ານ<input name="password" type="password" autocomplete="current-password" minlength="8" required></label>`}
   <button class="btn primary" type="submit">ເຂົ້າໃຊ້ Supson</button>
+  ${edgeIdentity?.mayBootstrap?button('ຕັ້ງຮ້ານທົດລອງ','edge-setup','ghost'):''}
   ${button('ລອງແບບສາທິດ · Demo','demo','ghost')}<small>Demo ບໍ່ສົ່ງອໍເດີ ຫຼືບັນທຶກການເງິນຈິງ.</small></form>
  </main><dialog id="dialog" aria-labelledby="dialog-title"></dialog></div>`;
 }
@@ -525,6 +527,10 @@ async function perform(action,node){
   }
   case 'save-order':await modalOrder();break;
   case 'edit-cart-line':{const line=state.cart.get(id);if(line)showLineOptions(state.catalog.find(p=>p.id===line.id)||line,line);break;}
+  case 'edge-setup':
+   if(!edgeIdentity?.mayBootstrap)break;
+   showDialog('ຕັ້ງຮ້ານທົດລອງ', `<form data-form="edge-setup"><label>ຊື່ຂອງເຈົ້າ<input name="name" required maxlength="120"></label><label>ຊື່ຮ້ານທົດລອງ<input name="shop" required maxlength="120"></label><label>ລະຫັດຕັ້ງຄ່າ<input name="setupToken" type="password" required minlength="32" maxlength="256" autocomplete="off"></label>${formWarning}<button type="submit" class="btn primary">ສ້າງຮ້ານທົດລອງ</button></form>`);
+   break;
   case 'enable-ready-alert':await enableReadyAlerts();break;
   case 'view-cart':{const c=el('cart-summary');c?.focus({preventScroll:true});c?.scrollIntoView({block:'center',behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'});break;}
   case 'rename':
@@ -579,7 +585,19 @@ app.addEventListener('submit',async e=>{
  const box=form.querySelector('[data-form-error]');if(box)box.hidden=true;
  try{
   switch(form.dataset.form){
-   case 'login':{const account=await call('/auth/login',{method:'POST',body:{email:String(dat.get('email')).trim(),password:String(dat.get('password'))}});state.user=account.user;state.err='';await loadOrganizations();break;}
+   case 'login':{const account=await call('/auth/login',{method:'POST',body:edgeIdentity?{}:{email:String(dat.get('email')).trim(),password:String(dat.get('password'))}});state.user=account.user;state.err='';await loadOrganizations();break;}
+   case 'edge-setup':{
+    if(!edgeIdentity?.mayBootstrap)throw new Error('Cloudflare Access administrator required');
+    const email=edgeIdentity.email,name=String(dat.get('name')).trim(),shop=String(dat.get('shop')).trim();
+    const bootstrapToken=String(dat.get('setupToken'));
+    await call('/platform/bootstrap-admin',{method:'POST',body:{email,name,bootstrapToken}}).catch(e=>{if(e.code!=='bootstrap_locked')throw e;});
+    await call('/auth/login',{method:'POST',body:{}});
+    const made=await call('/platform/organizations',{method:'POST',body:{name:shop,slug:'supson-staging-'+uid().replaceAll('-','').slice(0,12),ownerEmail:email,ownerName:name}});
+    const token=new URLSearchParams(new URL(made.ownerInvitation.url).hash.slice(1)).get('token');
+    await call('/auth/accept-invitation',{method:'POST',body:{token,email,name}});
+    location.reload();
+    break;
+   }
    case 'accept-invite':
    case 'accept-existing':await acceptInvite(form,dat);break;
    case 'staff-assign':await saveAssignments(form,dat);break;
@@ -682,6 +700,7 @@ setInterval(async()=>{
  try{if(['kitchen','ready'].includes(state.tab))await getKitchen();else await tickets();if(epoch===state.navEpoch){const kitchen=['kitchen','ready'].includes(state.tab);const box=el(kitchen?'kitchen-results':'ticket-results');if(box)box.innerHTML=kitchen?kitchenRows():ticketRows();}}catch{}
 },5000);
 async function boot(){
+ try{const mode=await call('/auth/mode');if(mode?.mode==='CLOUDFLARE_ACCESS')edgeIdentity=mode;}catch{}
  state.first=false;render();
  try{const session=await call('/auth/session');if(session?.user){state.user=session.user;if(inviteView){if(inviteView==='new')inviteView='existing';render();}else await loadOrganizations();}}
  catch(e){if(e.status!==401&&e.status!==404){state.err=describe(e);render();}}
@@ -696,14 +715,14 @@ function invitationPage(){
  else if(invalid)fields=`<section class="card login-form"><h2>ລິ້ງຄຳເຊີນບໍ່ຖືກຕ້ອງ</h2><p>ໃຫ້ຜູ້ຈັດການສົ່ງລິ້ງທີ່ຄົບຖ້ວນໃຫ້ໃໝ່.</p>${button('ກັບໜ້າເຂົ້າລະບົບ','invite-exit','ghost')}</section>`;
  else {
   const signed=existing&&state.user;
-  const instruction=existing?'ໃຊ້ອີເມວດຽວກັບທີ່ຜູ້ຈັດການສົ່ງຄຳເຊີນ.':'ຢືນຢັນອີເມວທີ່ຮັບຄຳເຊີນ ແລະສ້າງລະຫັດຜ່ານ.';
+  const instruction=edgeIdentity?'ໃຊ້ອີເມວດຽວກັບ Cloudflare Access.':existing?'ໃຊ້ອີເມວດຽວກັບທີ່ຜູ້ຈັດການສົ່ງຄຳເຊີນ.':'ຢືນຢັນອີເມວທີ່ຮັບຄຳເຊີນ ແລະສ້າງລະຫັດຜ່ານ.';
   fields=`<form class="card login-form" data-form="${existing?'accept-existing':'accept-invite'}"><h2>${existing?'ຕອບຮັບດ້ວຍບັນຊີເດີມ':'ສ້າງບັນຊີຈາກຄຳເຊີນ'}</h2><p>${instruction}</p><div class="banner error" data-form-error role="alert" hidden></div>
-  ${signed?`<p class="tag">ບັນຊີປັດຈຸບັນ: ${esc(state.user.email)}</p>`:'<label>ອີເມວຮັບຄຳເຊີນ<input name="email" type="email" autocomplete="username" required></label>'}
+  ${edgeIdentity?`<p class="tag">${esc(edgeIdentity.email)}</p>`:signed?`<p class="tag">ບັນຊີປັດຈຸບັນ: ${esc(state.user.email)}</p>`:'<label>ອີເມວຮັບຄຳເຊີນ<input name="email" type="email" autocomplete="username" required></label>'}
   ${existing?'':'<label>ຊື່ທີ່ໃຊ້ໃນຮ້ານ<input name="name" autocomplete="name" maxlength="100" required></label>'}
-  ${signed?'':`<label>ລະຫັດຜ່ານ<input name="password" type="password" autocomplete="${existing?'current-password':'new-password'}" minlength="${existing?8:12}" maxlength="128" required></label>`}
-  ${existing?'':'<label>ຢືນຢັນລະຫັດຜ່ານ<input name="password-confirm" type="password" autocomplete="new-password" minlength="12" maxlength="128" required></label>'}
+  ${signed||edgeIdentity?'':`<label>ລະຫັດຜ່ານ<input name="password" type="password" autocomplete="${existing?'current-password':'new-password'}" minlength="${existing?8:12}" maxlength="128" required></label>`}
+  ${existing||edgeIdentity?'':'<label>ຢືນຢັນລະຫັດຜ່ານ<input name="password-confirm" type="password" autocomplete="new-password" minlength="12" maxlength="128" required></label>'}
   <button class="btn primary" type="submit">${existing?'ຕອບຮັບຄຳເຊີນ':'ສ້າງບັນຊີແລະຕອບຮັບ'}</button>
-  <div class="wrap">${signed?button('ໃຊ້ບັນຊີອື່ນ','invite-signout','ghost'):button(existing?'ຂ້ອຍຍັງບໍ່ມີບັນຊີ':'ຂ້ອຍມີບັນຊີແລ້ວ',existing?'invite-new':'invite-existing','ghost')}${button('ຍົກເລີກ','invite-exit','ghost')}</div>
+  <div class="wrap">${edgeIdentity?'':signed?button('ໃຊ້ບັນຊີອື່ນ','invite-signout','ghost'):button(existing?'ຂ້ອຍຍັງບໍ່ມີບັນຊີ':'ຂ້ອຍມີບັນຊີແລ້ວ',existing?'invite-new':'invite-existing','ghost')}${button('ຍົກເລີກ','invite-exit','ghost')}</div>
   </form>`;
  }
  return `<div class="shell">${brandHeader()}<main id="content" class="login-grid"><section class="card login-art"><img src="./icon.svg" alt=""><span class="eyebrow">STAFF INVITATION</span><h1>ຍິນດີຕ້ອນຮັບ</h1><p>ເຂົ້າຮ່ວມທີມລົງບັນຊີ Supson POS</p></section>${fields}</main><dialog id="dialog" aria-labelledby="dialog-title"></dialog></div>`;
@@ -712,11 +731,13 @@ async function acceptInvite(form,data){
  mutationHint();
  if(!inviteToken)throw new Error('ບໍ່ພົບຄຳເຊີນ. ກະລຸນາເປີດລິ້ງຕົ້ນສະບັບໃໝ່.');
  const existing=form.dataset.form==='accept-existing';
- let email=existing&&state.user?state.user.email:String(data.get('email')||'').trim().toLowerCase();
+ let email=edgeIdentity?.email??(existing&&state.user?state.user.email:String(data.get('email')||'').trim().toLowerCase());
  const password=String(data.get('password')||'');
  if(!email)throw new Error('ກະລຸນາພິມອີເມວຮັບຄຳເຊີນ');
  const body={token:inviteToken,email};
- if(existing){
+ if(edgeIdentity){
+   const given=String(data.get('name')||state.user?.name||'').trim();if(given)body.name=given;
+ }else if(existing){
    if(!state.user){const signed=await call('/auth/login',{method:'POST',body:{email,password}});state.user=signed.user;form.querySelector('[name=password]').value='';}
  }else{
    if(password!==data.get('password-confirm'))throw new Error('ລະຫັດຢືນຢັນບໍ່ກົງກັນ');

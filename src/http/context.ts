@@ -20,6 +20,8 @@ export interface AuthActor {
 
 export interface AppDependencies {
   config: AppConfig;
+  /** Populated only by the Worker after native Cloudflare Access verification. */
+  accessIdentity?: { email: string };
   db?: Database;
   logger: Logger;
 }

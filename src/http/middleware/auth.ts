@@ -34,7 +34,7 @@ export function authMiddleware(deps: AppDependencies) {
       .where(and(eq(sessions.tokenHash, tokenHash), isNull(sessions.revokedAt), gt(sessions.expiresAt, new Date())))
       .limit(1);
 
-    if (!row) {
+    if (!row || (deps.accessIdentity && row.email.toLowerCase() !== deps.accessIdentity.email)) {
       throw new AppError("unauthenticated", "Session is invalid or expired", 401);
     }
 

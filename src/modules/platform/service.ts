@@ -30,7 +30,7 @@ import { setRlsContext } from "../../db/rls";
 const bootstrapAdminSchema = z.object({
   email: z.string().email(),
   name: z.string().min(1),
-  password: z.string().min(12).max(256),
+  password: z.string().min(12).max(256).optional(),
   bootstrapToken: z.string().max(256).optional()
 });
 
@@ -90,6 +90,9 @@ const createRoleSchema = z.object({
 
 export async function handleBootstrapAdmin(c: Context<AppBindings>, deps: AppDependencies) {
   const body = await parseJsonBody(c, bootstrapAdminSchema);
+  if ((!deps.accessIdentity && !body.password) || (deps.accessIdentity && deps.accessIdentity.email !== body.email.toLowerCase())) {
+    throw new AppError("bootstrap_not_authorized", "Platform bootstrap is not authorized", 403);
+  }
   const expectedToken = deps.config.PLATFORM_BOOTSTRAP_TOKEN;
   if (!expectedToken && deps.config.NODE_ENV === "production") {
     throw new AppError("bootstrap_disabled", "Platform bootstrap is not configured", 503);
@@ -112,7 +115,9 @@ export async function handleBootstrapAdmin(c: Context<AppBindings>, deps: AppDep
     if (Number(userCount?.value ?? 0) > 0) {
       throw new AppError("bootstrap_locked", "Platform admin bootstrap is available only before users exist", 409);
     }
-    const created = await createUser(tx, { email: body.email, name: body.name, password: body.password, platformAdmin: true });
+    const created = await createUser(tx, deps.accessIdentity
+      ? { email: body.email, name: body.name, accessOnly: true, platformAdmin: true }
+      : { email: body.email, name: body.name, password: body.password!, platformAdmin: true });
     await writeAudit(tx, {
       actorUserId: created.id,
       action: "CREATE",

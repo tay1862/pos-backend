@@ -195,6 +195,13 @@ export function createApp(deps: AppDependencies) {
   });
 
   api.post("/platform/bootstrap-admin", (c) => handleBootstrapAdmin(c, deps));
+  api.get("/auth/mode", (c) => {
+    c.header("Cache-Control", "no-store");
+    const identity = deps.accessIdentity;
+    return c.json({ data: identity
+      ? { mode: "CLOUDFLARE_ACCESS", email: identity.email, mayBootstrap: identity.email === deps.config.PLATFORM_ADMIN_EMAIL.toLowerCase() }
+      : { mode: "PASSWORD" } });
+  });
   api.post("/auth/login", (c) => handleLogin(c, deps));
   api.post("/auth/accept-invitation", (c) => handleAcceptInvitation(c, deps));
   api.post("/auth/logout", requireAuth, (c) => handleLogout(c, deps));

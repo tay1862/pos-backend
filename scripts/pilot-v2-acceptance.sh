@@ -6,15 +6,16 @@ BUN_BIN="${BUN_BIN:-bun}"
 PG_PORT="${SUPSON_PILOT_V2_PG_PORT:-55442}"
 SUITE="${1:-v2}"
 if (( $# > 1 )); then
-  echo "Usage: $(basename "$0") [v2|finance|catalog]" >&2
+  echo "Usage: $(basename "$0") [v2|finance|catalog|worker]" >&2
   exit 2
 fi
 case "$SUITE" in
   v2) TEST_FILE="tests/pilot-v2.acceptance.test.ts"; TEST_DB_VAR="SUPSON_PILOT_V2_DATABASE_URL" ;;
   finance) TEST_FILE="tests/pilot-money.integration.test.ts"; TEST_DB_VAR="SUPSON_MONEY_DATABASE_URL" ;;
   catalog) TEST_FILE="tests/pilot-catalog.integration.test.ts"; TEST_DB_VAR="SUPSON_CATALOG_TEST_DATABASE_URL" ;;
+  worker) TEST_FILE="tests/cloudflare-worker.integration.test.ts"; TEST_DB_VAR="SUPSON_WORKER_TEST_DATABASE_URL" ;;
   *)
-    echo "Usage: $(basename "$0") [v2|finance|catalog]" >&2
+    echo "Usage: $(basename "$0") [v2|finance|catalog|worker]" >&2
     exit 2 ;;
 esac
 if [[ ! "$PG_PORT" =~ ^[0-9]{4,5}$ ]] || (( 10#$PG_PORT < 1024 || 10#$PG_PORT > 65535 )); then

@@ -34,11 +34,14 @@ export function sessionCookieOptions(config: AppDependencies["config"]) {
 }
 
 export async function handleLogin(c: Context<AppBindings>, deps: AppDependencies) {
-  const body = await parseJsonBody(c, loginSchema);
+  const body = deps.accessIdentity ? undefined : await parseJsonBody(c, loginSchema);
   const db = requireDb(deps.db);
-  const [user] = await db.select().from(users).where(eq(users.email, body.email.toLowerCase())).limit(1);
+  const email = deps.accessIdentity?.email ?? body?.email.toLowerCase();
+  if (!email) throw new AppError("unauthenticated", "Authentication is required", 401);
+  const [user] = await db.select().from(users).where(eq(users.email, email)).limit(1);
 
-  if (!user || !(await verifySecret(body.password, user.passwordHash))) {
+  if (!user && deps.accessIdentity) throw new AppError("access_invitation_required", "Accept a Supson invitation before signing in", 403);
+  if (!user || (body && (user.passwordHash === accessOnlyPassword || !(await verifySecret(body.password, user.passwordHash))))) {
     throw new AppError("invalid_credentials", "Email or password is incorrect", 401);
   }
 
@@ -149,13 +152,16 @@ export async function handleRevokeSession(c: Context<AppBindings>, deps: AppDepe
   return c.json({ data: { ok: true } });
 }
 
-export async function createUser(db: Pick<Database, "insert">, input: { email: string; name: string; password: string; platformAdmin?: boolean }) {
+const accessOnlyPassword = "!cloudflare-access-only";
+type NewUser = {email: string; name: string; platformAdmin?: boolean}
+  & ({ password: string; accessOnly?: false } | { accessOnly: true; password?: never });
+export async function createUser(db: Pick<Database, "insert">, input: NewUser) {
   const [user] = await db
     .insert(users)
     .values({
       email: input.email.toLowerCase(),
       name: input.name,
-      passwordHash: await hashSecret(input.password),
+      passwordHash: input.accessOnly ? accessOnlyPassword : await hashSecret(input.password),
       platformAdmin: input.platformAdmin ?? false
     })
     .returning();
@@ -172,6 +178,9 @@ export function invitationUrl(base: string, token: string): string {
 
 export async function handleAcceptInvitation(c: Context<AppBindings>, deps: AppDependencies) {
   const body = await parseJsonBody(c, acceptInvitationSchema);
+  if (deps.accessIdentity && body.email !== deps.accessIdentity.email) {
+    throw new AppError("invalid_invitation", "Invitation token or email is invalid", 404);
+  }
   const db = requireDb(deps.db);
   const tokenHash = await sha256Hex(body.token);
 
@@ -195,7 +204,7 @@ export async function handleAcceptInvitation(c: Context<AppBindings>, deps: AppD
     if (invitation.targetUserId && existingUser?.id !== invitation.targetUserId) {
       throw new AppError("invitation_target_changed", "The invited account changed; request a new invitation", 409);
     }
-    if (existingUser) {
+    if (existingUser && !deps.accessIdentity) {
       const sessionUserId = await resolveAuthenticatedUserId(c, deps, tx);
       if (sessionUserId !== existingUser.id) {
         throw new AppError("invitation_login_required", "Sign in as the invited account before accepting this invitation", 401);
@@ -208,10 +217,12 @@ export async function handleAcceptInvitation(c: Context<AppBindings>, deps: AppD
     }
     let user = existingUser;
     if (!user) {
-      if (!body.name || !body.password) {
+      if (!body.name || (!deps.accessIdentity && !body.password)) {
         throw new AppError("invitation_credentials_required", "Choose a name and a password to activate the invited account", 400);
       }
-      user = await createUser(tx, { email: body.email, name: body.name, password: body.password });
+      user = await createUser(tx, deps.accessIdentity
+        ? { email: body.email, name: body.name, accessOnly: true }
+        : { email: body.email, name: body.name, password: body.password! });
     }
     const metadata: Record<string, unknown> = {};
     if (invitation.targetEmployeeId) {
