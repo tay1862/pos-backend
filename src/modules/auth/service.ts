@@ -1,7 +1,7 @@
-import { and, desc, eq, gt, isNull, ne } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, ne, sql } from "drizzle-orm";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { z } from "zod";
-import { invitations, sessions, users } from "../../db/schema";
+import { employeeLocations, employeeRoles, employees, invitations, locations, organizationMemberships, roles, sessions, users } from "../../db/schema";
 import type { Database } from "../../db";
 import type { Context } from "hono";
 import { AppError } from "../../infra/errors";
@@ -17,9 +17,10 @@ const loginSchema = z.object({
 });
 
 const acceptInvitationSchema = z.object({
-  token: z.string().min(32),
-  name: z.string().min(1),
-  password: z.string().min(12)
+  token: z.string().regex(/^[a-f0-9]{64}$/),
+  email: z.string().trim().email().max(254).transform((email) => email.toLowerCase()),
+  name: z.string().trim().min(1).max(120).optional(),
+  password: z.string().min(12).max(256).optional()
 });
 
 export function sessionCookieOptions(config: AppDependencies["config"]) {
@@ -163,69 +164,114 @@ export async function createUser(db: Pick<Database, "insert">, input: { email: s
   return user;
 }
 
+export function invitationUrl(base: string, token: string): string {
+  const url = new URL(base);
+  url.hash = new URLSearchParams({ token }).toString();
+  return url.toString();
+}
+
 export async function handleAcceptInvitation(c: Context<AppBindings>, deps: AppDependencies) {
   const body = await parseJsonBody(c, acceptInvitationSchema);
   const db = requireDb(deps.db);
   const tokenHash = await sha256Hex(body.token);
 
   const accepted = await db.transaction(async (tx) => {
+    // Invitation lookup has no selected tenant. Do not carry policy bypass into the grant writes.
     await setRlsContext(tx, { platformAdmin: true, local: true });
-    const [invitation] = await tx.select().from(invitations).where(eq(invitations.tokenHash, tokenHash)).limit(1);
-
-    if (!invitation) {
-      throw new AppError("invalid_invitation", "Invitation token is invalid", 404);
+    const [invitation] = await tx.select().from(invitations).where(eq(invitations.tokenHash, tokenHash)).limit(1).for("update");
+    if (!invitation || invitation.email.toLowerCase() !== body.email) {
+      throw new AppError("invalid_invitation", "Invitation token or email is invalid", 404);
     }
 
     if (invitation.status !== "PENDING" || invitation.acceptedAt || invitation.revokedAt) {
       throw new AppError("invitation_unavailable", "Invitation has already been used or revoked", 409);
     }
+    if (invitation.expiresAt <= new Date()) throw new AppError("invitation_expired", "Invitation has expired", 410);
 
-    await setRlsContext(tx, { organizationId: invitation.organizationId, platformAdmin: true, local: true });
-
-    if (invitation.expiresAt <= new Date()) {
-      await tx.update(invitations).set({ status: "EXPIRED" }).where(eq(invitations.id, invitation.id));
-      throw new AppError("invitation_expired", "Invitation has expired", 410);
+    await setRlsContext(tx, { organizationId: invitation.organizationId, platformAdmin: false, local: true });
+    // Serialize invitations from different tenants that target the same global email.
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`invite-account:${body.email}`}, 0))`);
+    const [existingUser] = await tx.select().from(users).where(eq(users.email, body.email)).limit(1);
+    if (invitation.targetUserId && existingUser?.id !== invitation.targetUserId) {
+      throw new AppError("invitation_target_changed", "The invited account changed; request a new invitation", 409);
     }
-
-    const [existingUser] = await tx.select().from(users).where(eq(users.email, invitation.email.toLowerCase())).limit(1);
     if (existingUser) {
       const sessionUserId = await resolveAuthenticatedUserId(c, deps, tx);
       if (sessionUserId !== existingUser.id) {
         throw new AppError("invitation_login_required", "Sign in as the invited account before accepting this invitation", 401);
       }
     }
-    const user = existingUser ?? (await createUser(tx, {
-        email: invitation.email,
-        name: body.name,
-        password: body.password
-      }));
 
-    await tx
-      .update(invitations)
-      .set({
-        status: "ACCEPTED",
-        acceptedAt: new Date()
-      })
-      .where(eq(invitations.id, invitation.id));
+    // Legacy links don't specify a grant; never make an account or add grants using one.
+    if (!invitation.targetEmployeeId && !existingUser) {
+      throw new AppError("invitation_reissue_required", "This invitation needs to be replaced by the administrator", 409);
+    }
+    let user = existingUser;
+    if (!user) {
+      if (!body.name || !body.password) {
+        throw new AppError("invitation_credentials_required", "Choose a name and a password to activate the invited account", 400);
+      }
+      user = await createUser(tx, { email: body.email, name: body.name, password: body.password });
+    }
+    const metadata: Record<string, unknown> = {};
+    if (invitation.targetEmployeeId) {
+      const org = invitation.organizationId;
+      const employeeId = invitation.targetEmployeeId;
+      const [employee] = await tx.select().from(employees).where(and(
+        eq(employees.organizationId, org), eq(employees.id, employeeId), eq(employees.active, false), isNull(employees.userId)
+      )).limit(1).for("update");
+      if (!employee) throw new AppError("invitation_grant_unavailable", "The reserved employee profile is no longer available", 409);
 
+      const [knownMember] = await tx.select({ id: organizationMemberships.id }).from(organizationMemberships).where(and(
+        eq(organizationMemberships.organizationId, org), eq(organizationMemberships.userId, user.id)
+      )).limit(1);
+      const [knownEmployee] = await tx.select({ id: employees.id }).from(employees).where(and(eq(employees.organizationId, org), eq(employees.userId, user.id))).limit(1);
+      if (knownMember || knownEmployee) throw new AppError("staff_already_linked", "This account already has a profile or membership in this organization", 409);
+
+      const roleAssignments = await tx.select({ id: roles.id, system: roles.system }).from(employeeRoles)
+        .innerJoin(roles, and(eq(roles.organizationId, employeeRoles.organizationId), eq(roles.id, employeeRoles.roleId)))
+        .where(and(eq(employeeRoles.organizationId, org), eq(employeeRoles.employeeId, employeeId)));
+      const locationAssignments = await tx.select({ id: locations.id, active: locations.active }).from(employeeLocations)
+        .innerJoin(locations, and(eq(locations.organizationId, employeeLocations.organizationId), eq(locations.id, employeeLocations.locationId)))
+        .where(and(eq(employeeLocations.organizationId, org), eq(employeeLocations.employeeId, employeeId)));
+      if (!invitation.grantsOwner && (
+        !roleAssignments.length || roleAssignments.some((role) => role.system) ||
+        !locationAssignments.length || locationAssignments.some((location) => !location.active)
+      )) throw new AppError("invitation_grant_unavailable", "The assigned roles or active locations are no longer available", 409);
+
+      const [membership] = await tx.insert(organizationMemberships).values({ organizationId: org, userId: user.id, isOwner: invitation.grantsOwner })
+        .onConflictDoNothing().returning({ id: organizationMemberships.id });
+      if (!membership) throw new AppError("staff_already_linked", "This account already has a membership in this organization", 409);
+      const [linked] = await tx.update(employees).set({ userId: user.id, active: true, updatedAt: new Date(), version: sql`${employees.version} + 1` })
+        .where(and(eq(employees.organizationId, org), eq(employees.id, employeeId), eq(employees.active, false), isNull(employees.userId))).returning({ id: employees.id });
+      if (!linked) throw new AppError("invitation_grant_unavailable", "The reserved employee profile is no longer available", 409);
+      Object.assign(metadata, {
+        targetEmployeeId: linked.id,
+        membershipId: membership.id,
+        isOwner: invitation.grantsOwner,
+        roleIds: roleAssignments.map((role) => role.id),
+        locationIds: locationAssignments.map((location) => location.id)
+      });
+    }
+
+    const [consumed] = await tx.update(invitations).set({ status: "ACCEPTED", acceptedAt: new Date() })
+      .where(and(eq(invitations.organizationId, invitation.organizationId), eq(invitations.id, invitation.id), eq(invitations.status, "PENDING")))
+      .returning({ id: invitations.id });
+    if (!consumed) throw new AppError("invitation_unavailable", "Invitation is no longer available", 409);
     await writeAudit(tx, {
       organizationId: invitation.organizationId,
       actorUserId: user.id,
       action: "UPDATE",
       entityType: "invitation",
       entityId: invitation.id,
-      requestId: c.get("requestId")
+      requestId: c.get("requestId"),
+      metadata
     });
-
     return user;
   });
 
-  return c.json({
-    data: {
-      user: publicUser(accepted),
-      accepted: true
-    }
-  });
+  c.header("Cache-Control", "no-store");
+  return c.json({ data: { user: publicUser(accepted), accepted: true } });
 }
 
 async function resolveAuthenticatedUserId(c: Context<AppBindings>, deps: AppDependencies, db: Pick<Database, "select">) {

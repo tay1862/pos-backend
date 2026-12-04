@@ -10,6 +10,8 @@ Android companion is for the designated cashier's Bluetooth printer.
 Start with the [pilot runbook](docs/SUPSON_PILOT_RUNBOOK.md), the
 [backend control changes](docs/SUPSON_PILOT_BACKEND.md), and the
 [Android setup and compatibility notes](android-print/README.md).
+See the [test evidence and outstanding release gates](docs/SUPSON_PILOT_EVIDENCE.md).
+ອ່ານ [ຄູ່ມືທົດລອງ ແລະ checklist ພາສາລາວ](docs/SUPSON_PILOT_LO.md).
 This branch is not approved for live money or production deployment.
 
 Ticket-first modular POS backend for multi-organization SaaS.

@@ -22,8 +22,29 @@ separately. Keep the KDS station view signed in using a kitchen account, not an 
 For a waiter who also records serving, grant both `kitchen.view` and
 `kitchen.serve` (not `kitchen.update`). Grant `payments.create` and
 `tickets.close` only to the cashier role used by the pilot.
-First organization/employee onboarding remains a release gate until proven with
-fresh accounts; test fixtures are not production provisioning instructions.
+On a new staging server, the platform administrator uses the documented
+`/api/v1/platform/bootstrap-admin` and `/api/v1/platform/organizations` endpoints
+to bootstrap once and create the restaurant. The staging HTTPS application
+expects a deployment-specific `bootstrapToken` for initial admin setup.
+Keep the returned owner activation
+link private and give it only to the intended owner. Set `INVITATION_BASE_URL`
+to the same HTTPS host at `/pos/`. The owner accepts in the web app, signs in,
+opens Staff, selects or creates the branch and role, then creates a staff
+invitation. Send the generated link privately only to that employee. Existing
+accounts accept by signing in; an invitation cannot reset their password.
+Expired, revoked, or unused pre-upgrade invitations should be reissued rather
+than converted by hand. For a lost unaccepted owner link, the platform admin
+can reissue it with `POST /api/v1/platform/organizations/:id/owner-invitations`;
+this does not replace an active owner. No invitation email is sent by Supson.
+
+In the same owner Staff workspace, set up a LAK menu category and dishes, then
+add an active kitchen station for the branch. Test one manually named order
+from a waiter phone and verify it appears at the selected station. Pilot menu
+entry supports a simple price per dish, not a full inventory or tax workflow.
+
+Disposable PostgreSQL tests cover first-owner/staff onboarding and restricted
+roles, but verify the same flow on the chosen staging HTTPS host before sharing
+real staff links. Never use synthetic test accounts as production credentials.
 
 ## Printer acceptance matrix
 
@@ -66,6 +87,12 @@ Run the internal checks with `bun run typecheck`, `bun test`, and
 for the HTTP test with disposable PostgreSQL. Re-run on each candidate. Default
 to no offline financial writes; a reconnect must not repeat a payment. Use a
 separate demo dataset and synthetic cash until the release gates are signed off.
+
+The optional backup drill creates a second separate PostgreSQL cluster and
+reconciles synthetic tickets, bills, cash/refund totals and audit events before
+checking restored cashier login. Run it before a pilot, then repeat on a
+staging backup with your storage/retention policy. A disposable-cluster timing
+is not a production recovery objective.
 
 For the browser-only demo smoke, install Playwright in a separate tool workspace
 and use `PLAYWRIGHT_MODULE` to point to it. With the app running at a loopback

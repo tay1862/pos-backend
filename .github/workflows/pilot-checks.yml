@@ -1,5 +1,7 @@
 name: Supson pilot checks
 on:
+  push:
+    branches: ["work/supson-pilot"]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -21,6 +23,15 @@ jobs:
       - run: bun run typecheck
       - run: bun test
       - run: bun run build
-      - run: bash scripts/pilot-postgres.sh
+      - run: docker compose --env-file .env.production.example -f compose.production.yaml --profile release config --quiet
+      - name: Install Chromium for pilot browser verification
+        run: |
+          npm --prefix "$RUNNER_TEMP/supson-browser" install --no-audit --no-fund playwright@1.62.1
+          "$RUNNER_TEMP/supson-browser/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Disposable PostgreSQL and browser verification
+        run: |
+          export SUPSON_PILOT_BROWSER=1
+          export SUPSON_PLAYWRIGHT_MODULE="$RUNNER_TEMP/supson-browser/node_modules/playwright/index.mjs"
+          bash scripts/pilot-postgres.sh
       - name: Native print encoding tests (no physical printer)
         run: bash android-print/run-tests.sh

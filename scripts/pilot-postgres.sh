@@ -20,7 +20,9 @@ if [[ ! -d node_modules ]]; then
 fi
 TMP="$(mktemp -d)"
 RUNNING=0
+RESTORE_RUNNING=0
 cleanup() {
+  if (( RESTORE_RUNNING )); then "$PG_BIN/pg_ctl" -D "$TMP/restore-data" -m fast -w stop >/dev/null || true; fi
   if (( RUNNING )); then "$PG_BIN/pg_ctl" -D "$TMP/data" -m fast -w stop >/dev/null || true; fi
   rm -rf -- "$TMP"
 }
@@ -62,3 +64,49 @@ export MIGRATION_DATABASE_URL SUPSON_PILOT_DATABASE_URL
 export INTEGRATION_DATABASE_URL="$SUPSON_PILOT_DATABASE_URL"
 "$BUN_BIN" run db:migrate
 "$BUN_BIN" test tests/postgres.integration.test.ts tests/pilot-flow.integration.test.ts
+
+if [[ "${SUPSON_PILOT_BACKUP_RESTORE:-0}" == "1" ]]; then
+  RESTORE_PORT="${SUPSON_PILOT_RESTORE_PORT:-55433}"
+  if [[ ! "$RESTORE_PORT" =~ ^[0-9]{4,5}$ ]] || (( 10#$RESTORE_PORT < 1024 || 10#$RESTORE_PORT > 65535 || 10#$RESTORE_PORT == PG_PORT )); then
+    echo "SUPSON_PILOT_RESTORE_PORT must be a different non-privileged TCP port." >&2
+    exit 1
+  fi
+  RESTORE_PORT=$((10#$RESTORE_PORT))
+  if [[ -n "${SUPSON_PILOT_PG_CLIENT_BIN:-}" ]]; then
+    DUMP_BIN="$SUPSON_PILOT_PG_CLIENT_BIN/pg_dump"
+    RESTORE_BIN="$SUPSON_PILOT_PG_CLIENT_BIN/pg_restore"
+  elif [[ -x "$PG_BIN/pg_dump" && -x "$PG_BIN/pg_restore" ]]; then
+    DUMP_BIN="$PG_BIN/pg_dump"
+    RESTORE_BIN="$PG_BIN/pg_restore"
+  else
+    DUMP_BIN="$(command -v pg_dump || true)"
+    RESTORE_BIN="$(command -v pg_restore || true)"
+  fi
+  if [[ ! -x "$DUMP_BIN" || ! -x "$RESTORE_BIN" ]] ||
+    ! "$DUMP_BIN" --version | grep -Eq '\(PostgreSQL\) 16[.]' ||
+    ! "$RESTORE_BIN" --version | grep -Eq '\(PostgreSQL\) 16[.]'; then
+    echo "Install PostgreSQL 16 client tools or set SUPSON_PILOT_PG_CLIENT_BIN." >&2
+    exit 1
+  fi
+
+  # Recover to a fresh second cluster, not just a database beside the source.
+  "$PG_BIN/initdb" -D "$TMP/restore-data" -U pilot_admin --auth=trust --encoding=UTF8 --no-locale >/dev/null
+  "$PG_BIN/pg_ctl" -D "$TMP/restore-data" -l "$TMP/restore.log" -o "-h 127.0.0.1 -p $RESTORE_PORT -c unix_socket_directories=''" -w start >/dev/null || { cat "$TMP/restore.log"; exit 1; }
+  RESTORE_RUNNING=1
+  RESTORE_DATABASE_NAME="supson_pilot_${RANDOM}${RANDOM}"
+  RESTORE_ADMIN_URL="postgres://pilot_admin@127.0.0.1:$RESTORE_PORT/$RESTORE_DATABASE_NAME"
+  RESTORE_RUNTIME_URL="postgres://pilot_runtime@127.0.0.1:$RESTORE_PORT/$RESTORE_DATABASE_NAME"
+  PILOT_ADMIN_URL="postgres://pilot_admin@127.0.0.1:$RESTORE_PORT/postgres" PILOT_DATABASE_NAME="$RESTORE_DATABASE_NAME" \
+    "$BUN_BIN" "$ROOT/scripts/pilot-prepare-postgres.ts"
+  PILOT_SOURCE_ADMIN_URL="$MIGRATION_DATABASE_URL" PILOT_TARGET_ADMIN_URL="$RESTORE_ADMIN_URL" \
+    PILOT_SOURCE_RUNTIME_URL="$SUPSON_PILOT_DATABASE_URL" PILOT_TARGET_RUNTIME_URL="$RESTORE_RUNTIME_URL" \
+    PILOT_DUMP_BIN="$DUMP_BIN" PILOT_RESTORE_BIN="$RESTORE_BIN" PILOT_ARCHIVE_PATH="$TMP/supson-pilot.dump" \
+    "$BUN_BIN" "$ROOT/scripts/pilot-backup-restore.ts"
+  INTEGRATION_DATABASE_URL="$RESTORE_RUNTIME_URL" "$BUN_BIN" test tests/postgres.integration.test.ts
+fi
+
+# Separate process: this suite reuses the seeded admin and makes other fixture
+# organizations, so it runs after reconciliation of the original pilot org.
+if [[ -f tests/onboarding.integration.test.ts ]]; then
+  "$BUN_BIN" test tests/onboarding.integration.test.ts
+fi

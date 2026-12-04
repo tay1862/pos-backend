@@ -1,6 +1,27 @@
 import {call,friendly,micros,decimal,money,scaledProduct,ApiError} from './api.js';
 import {icon,doodle} from './icons.js';
 
+// A one-use invitation exists only in this module's memory. Fragment links
+// keep it out of HTTP logs; query links are recognized for old invitations.
+function takeInvitation(){
+ const clean=new URL(location.href);
+ const hash=new URLSearchParams(clean.hash.slice(1));
+ const keys=['token','invite'];
+ const tokens=keys.flatMap(key=>[...hash.getAll(key),...clean.searchParams.getAll(key)]);
+ if(!tokens.length)return {token:null,error:false};
+ for(const key of keys){hash.delete(key);clean.searchParams.delete(key);}
+ clean.hash=hash.toString();
+ history.replaceState(history.state,'',clean.pathname+clean.search+clean.hash);
+ const token=tokens.length===1&&/^[a-zA-Z0-9_-]{32,256}$/.test(tokens[0])?tokens[0]:null;
+ return {token,error:!token};
+}
+const receivedInvite=takeInvitation();
+let inviteToken=receivedInvite.token;
+receivedInvite.token=null;
+let inviteView=inviteToken?'new':receivedInvite.error?'invalid':null;
+let activatedEmail='';
+let inviteLink='';
+let staffData=null;
 const app=document.querySelector('#app');
 const el=(id)=>document.getElementById(id);
 const esc=(v='')=>String(v??'').replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
@@ -57,7 +78,7 @@ function authPage(){
   <section class="card login-art"><img src="./icon.svg" alt=""><span class="eyebrow">KANGHAN VALLEY</span><h1>ຮ້ານຍິ້ມໄດ້</h1><p>ຮັບອໍເດີ, ຈັດຄົວ, ຄິດເງິນໃນບ່ອນດຽວ</p></section>
   <form class="card login-form" data-form="login"><span class="eyebrow">STAFF SIGN IN</span><h2>ເຂົ້າລະບົບ</h2>
   ${err(state.err)}<div class="banner error" data-form-error role="alert" hidden></div>
-  <label>ອີເມວ<input name="email" type="email" autocomplete="username" required placeholder="name@example.com"></label>
+  <label>ອີເມວ<input name="email" type="email" autocomplete="username" required placeholder="name@example.com" value="${esc(activatedEmail)}"></label>
   <label>ລະຫັດຜ່ານ<input name="password" type="password" autocomplete="current-password" minlength="8" required></label>
   <button class="btn primary" type="submit">ເຂົ້າໃຊ້ Supson</button>
   ${button('ລອງແບບສາທິດ · Demo','demo','ghost')}<small>Demo ບໍ່ສົ່ງອໍເດີ ຫຼືບັນທຶກການເງິນຈິງ.</small></form>
@@ -68,6 +89,7 @@ function venuePage(){
  <section class="card login-form"><span class="eyebrow">WORKSPACE</span><h2>ເລືອກຮ້ານແລະສາຂາ</h2>${err(state.err)}
  ${state.orgs.length?choose('ຮ້ານ','venue-org',[{id:'',name:'ເລືອກຮ້ານ'},...state.orgs],state.org?.id):warn('ບໍ່ພົບຮ້ານທີ່ບັນຊີນີ້ເຂົ້າໄດ້. ໃຫ້ຜູ້ຈັດການກວດສິດ.')}
  ${state.org?(state.locations.length?choose('ສາຂາ','venue-location',[{id:'',name:'ເລືອກສາຂາ'},...state.locations]):warn('ບໍ່ພົບສາຂາທີ່ໃຊ້ງານໄດ້.')):''}
+ ${state.org?.isOwner?button('ຈັດການທີມແລະສາຂາ','staff','primary'):''}
  ${button('ໂຫຼດລາຍການຮ້ານໃໝ່','venue-reload','ghost','refresh')}</section></main><dialog id="dialog" aria-labelledby="dialog-title"></dialog></div>`;
 }
 function hero(){const h=headings[state.tab];return `<section class="hero"><div><span class="eyebrow">${h[0]}</span><h1>${h[1]}</h1><p>${h[2]}</p></div>${doodle(state.tab==='menu'?1:state.tab==='kitchen'?2:0)}</section>`;}
@@ -141,9 +163,11 @@ function statusLines(){
 function render(){
  cartObserver?.disconnect();
  if(state.first){app.innerHTML='<main class="loading">Supson POS · ກຳລັງໂຫຼດ…</main>';return;}
+ if(inviteView){app.innerHTML=invitationPage();return;}
  if(!state.user){app.innerHTML=authPage();return;}
+ if(state.tab==='staff'&&state.org){app.innerHTML=staffPage();return;}
  if(!state.location){app.innerHTML=venuePage();return;}
- const n=navDefs.filter(x=>permittedTab(x[0])); const content=!n.length?empty('ບໍ່ມີສິດ POS','ກະລຸນາກວດສິດກັບຜູ້ຈັດການ.'):state.tab==='menu'?showMenu():state.tab==='kitchen'?showKitchen():state.detail?showDetail():showTickets();
+ const n=navDefs.filter(x=>permittedTab(x[0])); const content=!n.length?empty('ບໍ່ມີສິດ POS','ກະລຸນາກວດສິດກັບຜູ້ຈັດການ.'):state.tab==='staff'?showStaff():state.tab==='menu'?showMenu():state.tab==='kitchen'?showKitchen():state.detail?showDetail():showTickets();
  app.innerHTML=`<div class="shell">${brandHeader()}<nav class="nav" aria-label="Supson POS">${n.map(([id,label,i])=>`<button data-action="nav" data-id="${id}" ${state.tab===id?'aria-current="page"':''}>${icon(i)}${label}</button>`).join('')}</nav><main class="main" id="content">${hero()}${statusLines()}${content}</main><dialog id="dialog" aria-labelledby="dialog-title"></dialog></div>`;
  const mini=el('mini-cart'),cart=el('cart-summary');
  if(mini&&cart&&'IntersectionObserver' in window){
@@ -339,7 +363,28 @@ async function perform(action,node){
  switch(action){
   case 'demo':await demoSetup();break;
   case 'venue-reload':await loadOrganizations();break;
-  case 'settings':showDialog('ການຕັ້ງຄ່າ',`<div class="stack"><p>${esc(state.location?.name||state.user?.email||'Supson')}</p><p>iPhone: Safari → Share → Add to Home Screen.</p>${state.demo?'':button('ປ່ຽນຮ້ານ/ສາຂາ','switch-venue','ghost')}${button('ອອກຈາກລະບົບ','logout','danger')}</div>`);break;
+  case 'invite-existing':inviteView='existing';render();break;
+  case 'invite-new':inviteView='new';render();break;
+  case 'invite-signout':await call('/auth/logout',{method:'POST'});state.user=null;inviteView='existing';render();break;
+  case 'invite-exit':{
+   inviteToken=null;inviteView=null;render();
+   if(state.user&&!state.orgs.length)await loadOrganizations();break;
+  }
+  case 'staff':await openStaff();break;
+  case 'staff-back':{
+   staffData=null;inviteLink='';state.tab='tickets';
+   if(state.location)await openTab(permittedTab('tickets')?'tickets':'kitchen');
+   else await chooseOrg(state.org.id);
+   break;
+  }
+  case 'staff-role':showRole();break;
+  case 'staff-location':showLocation();break;
+  case 'staff-menu':showMenuSetup();break;
+  case 'staff-station':showStationSetup();break;
+  case 'staff-invite':showCreateInvite();break;
+  case 'invite-copy':await copyInvite();break;
+  case 'invite-revoke':showRevokeInvite(id);break;
+  case 'settings':showDialog('ການຕັ້ງຄ່າ',`<div class="stack"><p>${esc(state.location?.name||state.user?.email||'Supson')}</p><p>iPhone: Safari → Share → Add to Home Screen.</p>${state.demo?'':(state.org?.isOwner?button('ຈັດການທີມແລະສາຂາ','staff','primary'):'')+button('ປ່ຽນຮ້ານ/ສາຂາ','switch-venue','ghost')}${button('ອອກຈາກລະບົບ','logout','danger')}</div>`);break;
   case 'switch-venue':state.org=null;state.location=null;write('venue',null);render();break;
   case 'logout':
    if(!state.demo)await call('/auth/logout',{method:'POST'});
@@ -384,7 +429,7 @@ async function perform(action,node){
   case 'copy':{
    if(state.demo||!state.receipt)return;
    try{await navigator.clipboard.writeText('SUPSON-RECEIPT/1\n'+receiptBody(state.receipt));el('receipt-status').textContent='ສຳເນົາແລ້ວ. ວາງໃນ Supson Print.';}
-   catch{const box=document.querySelector('.receipt');const range=document.createRange();range.selectNodeContents(box);getSelection()?.removeAllRanges();getSelection()?.addRange(range);el('receipt-status').textContent='ຄັດລອກຂໍ້ຄວາມທີ່ເລືອກນີ້ໄດ້.';}
+   catch{document.querySelector('.receipt-copy')?.remove();const input=document.createElement('textarea');input.readOnly=true;input.rows=5;input.className='receipt-copy';input.setAttribute('aria-label','ຂໍ້ຄວາມໃບບິນ Supson Print');input.value='SUPSON-RECEIPT/1\n'+receiptBody(state.receipt);el('receipt-status').textContent='ຄັດລອກຂໍ້ຄວາມທີ່ເລືອກນີ້ໄດ້.';el('receipt-status').after(input);input.focus();input.select();}
    break;
   }
  }
@@ -415,6 +460,14 @@ app.addEventListener('submit',async e=>{
  try{
   switch(form.dataset.form){
    case 'login':{const account=await call('/auth/login',{method:'POST',body:{email:String(dat.get('email')).trim(),password:String(dat.get('password'))}});state.user=account.user;state.err='';await loadOrganizations();break;}
+   case 'accept-invite':
+   case 'accept-existing':await acceptInvite(form,dat);break;
+   case 'staff-create-invite':await createStaffInvite(dat);break;
+   case 'staff-create-role':await createTeamRole(dat);break;
+   case 'staff-create-location':await createStaffLocation(dat);break;
+   case 'staff-create-menu':await createMenuSetup(dat);break;
+   case 'staff-create-station':await createStationSetup(dat);break;
+   case 'staff-revoke-invite':await revokeStaffInvite(form.dataset.id);break;
    case 'save-order':{const base=state.edit;
     await saveOrder({...(base?{id:base.ticket.id,order:base.order.id}:{label:validateLabel(String(dat.get('label')||''))}),key:uid(),station:el('send-station')?.value||'',dispatchKey:uid(),lines:[...state.cart.values()].map(x=>({...x,key:uid()}))});break;}
    case 'rename':{
@@ -441,8 +494,17 @@ app.addEventListener('submit',async e=>{
 });
 function connection(){state.network=navigator.onLine;announce(state.network?'ເຊື່ອມຄືນແລ້ວ':'ຂາດການເຊື່ອມຕໍ່');if(!state.busy&&!currentPage()&&!app.contains(document.activeElement))render();}
 window.addEventListener('online',connection);window.addEventListener('offline',connection);
+window.addEventListener('hashchange',()=>{
+ const next=takeInvitation();
+ if(!next.token&&!next.error)return;
+ inviteLink='';state.navEpoch++;
+ inviteToken=next.token;
+ inviteView=next.error?'invalid':state.user?'existing':'new';
+ render();
+});
+
 setInterval(async()=>{
- if(state.demo||!state.location||state.busy||currentPage()||document.hidden||!navigator.onLine||['menu'].includes(state.tab)||state.detail||state.kNext)return;
+ if(state.tab==='staff'||inviteView||state.demo||!state.location||state.busy||currentPage()||document.hidden||!navigator.onLine||['menu'].includes(state.tab)||state.detail||state.kNext)return;
  const active=document.activeElement;
  if(app.contains(active)&&active.matches('input,button,select'))return;
  const epoch=state.navEpoch;
@@ -450,8 +512,201 @@ setInterval(async()=>{
 },5000);
 async function boot(){
  state.first=false;render();
- try{const session=await call('/auth/session');if(session?.user){state.user=session.user;await loadOrganizations();}}
+ try{const session=await call('/auth/session');if(session?.user){state.user=session.user;if(inviteView){if(inviteView==='new')inviteView='existing';render();}else await loadOrganizations();}}
  catch(e){if(e.status!==401&&e.status!==404){state.err=describe(e);render();}}
 }
+document.addEventListener('close',event=>{if(event.target.id==='dialog'&&inviteLink){inviteLink='';event.target.replaceChildren();}},true);
 if('serviceWorker' in navigator&&window.isSecureContext)window.addEventListener('load',()=>navigator.serviceWorker.register('./sw.js').catch(()=>{}));
+
+function invitationPage(){
+ const existing=inviteView==='existing',complete=inviteView==='done',invalid=inviteView==='invalid';
+ let fields='';
+ if(complete)fields=`<section class="card login-form"><h2>ເປີດໃຊ້ບັນຊີແລ້ວ</h2><p>ຕອບຮັບຄຳເຊີນແລ້ວ. ${state.user?'ເປີດ Supson ເພື່ອເລືອກຮ້ານ.':'ເຂົ້າລະບົບດ້ວຍອີເມວຮັບຄຳເຊີນ.'}</p>${button(state.user?'ເປີດ Supson POS':'ໄປໜ້າເຂົ້າລະບົບ','invite-exit','primary')}</section>`;
+ else if(invalid)fields=`<section class="card login-form"><h2>ລິ້ງຄຳເຊີນບໍ່ຖືກຕ້ອງ</h2><p>ໃຫ້ຜູ້ຈັດການສົ່ງລິ້ງທີ່ຄົບຖ້ວນໃຫ້ໃໝ່.</p>${button('ກັບໜ້າເຂົ້າລະບົບ','invite-exit','ghost')}</section>`;
+ else {
+  const signed=existing&&state.user;
+  const instruction=existing?'ໃຊ້ອີເມວດຽວກັບທີ່ຜູ້ຈັດການສົ່ງຄຳເຊີນ.':'ຢືນຢັນອີເມວທີ່ຮັບຄຳເຊີນ ແລະສ້າງລະຫັດຜ່ານ.';
+  fields=`<form class="card login-form" data-form="${existing?'accept-existing':'accept-invite'}"><h2>${existing?'ຕອບຮັບດ້ວຍບັນຊີເດີມ':'ສ້າງບັນຊີຈາກຄຳເຊີນ'}</h2><p>${instruction}</p><div class="banner error" data-form-error role="alert" hidden></div>
+  ${signed?`<p class="tag">ບັນຊີປັດຈຸບັນ: ${esc(state.user.email)}</p>`:'<label>ອີເມວຮັບຄຳເຊີນ<input name="email" type="email" autocomplete="username" required></label>'}
+  ${existing?'':'<label>ຊື່ທີ່ໃຊ້ໃນຮ້ານ<input name="name" autocomplete="name" maxlength="100" required></label>'}
+  ${signed?'':`<label>ລະຫັດຜ່ານ<input name="password" type="password" autocomplete="${existing?'current-password':'new-password'}" minlength="${existing?8:12}" maxlength="128" required></label>`}
+  ${existing?'':'<label>ຢືນຢັນລະຫັດຜ່ານ<input name="password-confirm" type="password" autocomplete="new-password" minlength="12" maxlength="128" required></label>'}
+  <button class="btn primary" type="submit">${existing?'ຕອບຮັບຄຳເຊີນ':'ສ້າງບັນຊີແລະຕອບຮັບ'}</button>
+  <div class="wrap">${signed?button('ໃຊ້ບັນຊີອື່ນ','invite-signout','ghost'):button(existing?'ຂ້ອຍຍັງບໍ່ມີບັນຊີ':'ຂ້ອຍມີບັນຊີແລ້ວ',existing?'invite-new':'invite-existing','ghost')}${button('ຍົກເລີກ','invite-exit','ghost')}</div>
+  </form>`;
+ }
+ return `<div class="shell">${brandHeader()}<main id="content" class="login-grid"><section class="card login-art"><img src="./icon.svg" alt=""><span class="eyebrow">STAFF INVITATION</span><h1>ຍິນດີຕ້ອນຮັບ</h1><p>ເຂົ້າຮ່ວມທີມລົງບັນຊີ Supson POS</p></section>${fields}</main><dialog id="dialog" aria-labelledby="dialog-title"></dialog></div>`;
+}
+async function acceptInvite(form,data){
+ mutationHint();
+ if(!inviteToken)throw new Error('ບໍ່ພົບຄຳເຊີນ. ກະລຸນາເປີດລິ້ງຕົ້ນສະບັບໃໝ່.');
+ const existing=form.dataset.form==='accept-existing';
+ let email=existing&&state.user?state.user.email:String(data.get('email')||'').trim().toLowerCase();
+ const password=String(data.get('password')||'');
+ if(!email)throw new Error('ກະລຸນາພິມອີເມວຮັບຄຳເຊີນ');
+ const body={token:inviteToken,email};
+ if(existing){
+   if(!state.user){const signed=await call('/auth/login',{method:'POST',body:{email,password}});state.user=signed.user;form.querySelector('[name=password]').value='';}
+ }else{
+   if(password!==data.get('password-confirm'))throw new Error('ລະຫັດຢືນຢັນບໍ່ກົງກັນ');
+   const given=String(data.get('name')||'').trim();if(!given)throw new Error('ກະລຸນາໃສ່ຊື່ຂອງເຈົ້າ');
+   body.name=given;body.password=password;
+ }
+ const res=await call('/auth/accept-invitation',{method:'POST',body});
+ if(!res?.accepted)throw new Error('ຍັງບໍ່ຢືນຢັນການຕອບຮັບ. ກວດກັບຜູ້ຈັດການກ່ອນ.');
+ inviteToken=null;inviteView='done';activatedEmail=res.user?.email||email;form.reset();
+ announce('ຕອບຮັບຄຳເຊີນສຳເລັດ');render();
+}
+const staffTemplates=[
+ {name:'Waiter',display:'ພະນັກງານເສີບ',description:'Open Tickets, send orders, and serve finished dishes; no payments.',permissions:['catalog.view','tickets.view','tickets.create','tickets.update','kitchen.dispatch','kitchen.view','kitchen.serve']},
+ {name:'Kitchen',display:'ພະນັກງານຄົວ',description:'Kitchen display and preparation only; no payments.',permissions:['kitchen.view','kitchen.update']},
+ {name:'Cashier',display:'ແຄຊເຊຍ',description:'Read open Tickets, collect payments, and close Tickets; no refunds.',permissions:['tickets.view','payments.create','tickets.close']}
+];
+function staffPage(){
+ return `<div class="shell">${brandHeader()}<main id="content" class="main"><section class="hero"><div><span class="eyebrow">STAFF SETUP</span><h1>ທີມງານ Supson</h1><p>${esc(state.org.name)} · ຈັດການສາຂາ, ບົດບາດ ແລະຄຳເຊີນ</p></div>${doodle(2)}</section>
+ ${err(state.pageErr)}${note(state.notice)}<div class="toolbar">${button('ກັບຄືນ','staff-back','ghost','arrow')}${button('ສ້າງຄຳເຊີນ','staff-invite','primary','plus',staffRoles().length&&staffData?.locations?.length?'':'disabled')}${button('ເພີ່ມບົດບາດ','staff-role','ghost','plus')}${button('ເພີ່ມສາຂາ','staff-location','ghost','plus')}</div>${showStaff()}${shopSetupCard()}</main><dialog id="dialog" aria-labelledby="dialog-title"></dialog></div>`;
+}
+function staffRoles(){
+ return (staffData?.roles??[]).filter(r=>!r.system&&String(r.name).toLowerCase()!=='owner');
+}
+function showStaff(){
+ if(!staffData)return empty('ກຳລັງໂຫຼດທີມງານ','ລໍຖ້າລາຍຊື່ຈາກເຊີບເວີ.');
+ const l=staffData.locations.length;
+ const roles=staffRoles();
+ return `<div class="staff-columns"><section class="card stack"><h2>ຄຳເຊີນພະນັກງານ</h2><p class="description muted">Supson ສ້າງລິ້ງໃຫ້ເຈົ້າສົ່ງແບບສ່ວນຕົວ; ບໍ່ສົ່ງອີເມວອັດຕະໂນມັດ.</p>
+ ${(!l||!roles.length)?warn('ສ້າງສາຂາ ແລະຢ່າງນ້ອຍ 1 ບົດບາດກ່ອນເຊີນ.'):''}
+ ${staffData.invites.length?staffData.invites.map(r=>`<div class="line"><div class="line-details"><strong>${esc(r.displayName||r.email)}</strong><br><small>${esc(r.email)} · ${esc(r.status)}</small></div>${r.status==='PENDING'?button('ຍົກເລີກ','invite-revoke','ghost','',`data-id="${esc(r.id)}"`):''}</div>`).join(''):'<p class="muted">ຍັງບໍ່ມີຄຳເຊີນ</p>'}
+ </section><section class="card stack"><h2>ທີມປັດຈຸບັນ</h2><p class="muted">${l} ສາຂາ · ${roles.length} ບົດບາດໃຊ້ເຊີນໄດ້</p>
+ ${staffData.employees.map(r=>`<div class="line"><strong>${esc(r.displayName)}</strong><small class="tag ${r.active?'good':''}">${r.active?'ໃຊ້ງານ':'ຍັງບໍ່ເປີດ'}</small></div>`).join('')||'<p class="muted">ຍັງບໍ່ມີລາຍຊື່ພະນັກງານ</p>'}
+ </section></div>`;
+}
+async function openStaff(){
+ if(state.demo||!state.org?.isOwner)throw new Error('ສະເພາະເຈົ້າຂອງຮ້ານທີ່ຈັດການຄຳເຊີນໄດ້');
+ state.tab='staff';state.pageErr='';state.notice='';staffData=null;render();
+ try{await refreshStaff();}catch(e){state.pageErr=describe(e);render();}
+}
+async function refreshStaff(draw=true){
+ const [locations,roles,employees,invites]=await Promise.all(['/locations','/roles','/employees','/staff-invitations'].map(path=>orgQuery(path)));
+ staffData={locations:locations.filter(x=>x.active!==false),roles,employees,invites};if(draw)render();
+}
+const formWarning='<div class="banner error" data-form-error role="alert" hidden></div>';
+function showCreateInvite(){
+ const options=staffRoles().map(r=>({id:r.id,name:r.name}));if(!options.length||!staffData.locations.length)throw new Error('ເພີ່ມບົດບາດ ແລະສາຂາກ່ອນ');
+ showDialog('ສ້າງຄຳເຊີນພະນັກງານ',`<form data-form="staff-create-invite"><label>ຊື່ພະນັກງານ<input name="displayName" autocomplete="off" required maxlength="100"></label><label>ອີເມວ<input name="email" type="email" autocomplete="off" required></label>
+ ${choose('ບົດບາດ','staff-role-id',options)}${choose('ສາຂາ','staff-location-id',staffData.locations,state.location?.id)}
+ ${formWarning}<button type="submit" class="btn primary">ສ້າງລິ້ງຄຳເຊີນ</button></form>`);
+}
+async function createStaffInvite(data){
+ mutationHint();const email=String(data.get('email')||'').trim(),displayName=String(data.get('displayName')||'').trim();
+ const role=el('staff-role-id').value,loc=el('staff-location-id').value;
+ if(!email||!displayName||!role||!loc)throw new Error('ກວດໃຫ້ຄົບ: ຊື່, ອີເມວ, ສາຂາ ແລະບົດບາດ');
+ const res=await orgQuery('/staff-invitations',{method:'POST',body:{email,displayName,locationIds:[loc],roleIds:[role]}});
+ state.notice='ສ້າງຄຳເຊີນແລ້ວ';try{await refreshStaff(false);}catch{}
+ render();
+ const url=new URL(res.url,location.origin);
+ if(url.origin!==location.origin||!['https:','http:'].includes(url.protocol)||url.username||url.password)throw new Error('ຕັ້ງຄ່າ URL ຄຳເຊີນໃຫ້ໃຊ້ origin ດຽວກັບ Supson.');
+ const fragment=new URLSearchParams(url.hash.slice(1));
+ const raw=fragment.get('token')||url.searchParams.get('token');
+ if(!raw||!(/^[A-Za-z0-9_-]{32,256}$/.test(raw)))throw new Error('ລິ້ງຄຳເຊີນທີ່ server ສົ່ງມາບໍ່ຖືກຕ້ອງ.');
+ // Only supply a same-origin /pos fragment link; never a token query.
+ const safe=new URL('./',location.href);safe.search='';safe.hash=new URLSearchParams({token:raw}).toString();
+ showDialog('ຄຳເຊີນພ້ອມສົ່ງ',`<div class="stack"><p>ສົ່ງລິ້ງນີ້ສ່ວນຕົວຫາ ${esc(res.email)}. ລິ້ງໃຊ້ໄດ້ຄັ້ງດຽວ ແລະຈະບໍ່ສະແດງອີກຫຼັງຈາກປິດ.</p><label>ລິ້ງຄຳເຊີນ<input id="invitation-link" type="text" readonly autocomplete="off"></label>
+ ${button('ສຳເນົາລິ້ງ','invite-copy','primary')}<p id="invite-copy-state" aria-live="polite"></p></div>`);
+ inviteLink=safe.href;el('invitation-link').value=inviteLink;
+}
+async function copyInvite(){
+ if(!inviteLink)return;
+ try{await navigator.clipboard.writeText(inviteLink);el('invite-copy-state').textContent='ສຳເນົາລິ້ງແລ້ວ.';}
+ catch{el('invitation-link').select();el('invite-copy-state').textContent='ຄັດລອກລິ້ງຈາກຂໍ້ຄວາມທີ່ເລືອກ.';}
+}
+function showRole(){
+ const used=new Set((staffData?.roles??[]).map(x=>x.name));
+ const templates=staffTemplates.filter(r=>!used.has(r.name));
+ if(!templates.length){showDialog('ບົດບາດພ້ອມແລ້ວ','<p>ມີທັງສາມບົດບາດແລ້ວ: ເສີບ, ຄົວ ແລະແຄຊເຊຍ.</p>');return;}
+ showDialog('ເພີ່ມບົດບາດພື້ນຖານ',`<form data-form="staff-create-role">${choose('ບົດບາດ','role-template',templates.map(x=>({id:x.name,name:x.display})))}<p class="description">ໃຫ້ສະເພາະສິດທີ່ຈຳເປັນ: ເສີບບໍ່ຮັບເງິນ, ຄົວເບິ່ງຄິວຄົວ, ແຄຊເຊຍຮັບເງິນໄດ້ແຕ່ບໍ່ຄືນເງິນ.</p>
+ ${formWarning}<button type="submit" class="btn primary">ສ້າງບົດບາດ</button></form>`);
+}
+async function createTeamRole(){
+ mutationHint();const template=staffTemplates.find(x=>x.name===el('role-template').value);
+ if(!template)throw new Error('ເລືອກບົດບາດກ່ອນ');
+ await orgQuery('/roles',{method:'POST',body:{name:template.name,description:template.description,permissionCodes:template.permissions}});
+ state.notice='ເພີ່ມບົດບາດແລ້ວ';await refreshStaff();
+}
+function showLocation(){
+ showDialog('ເພີ່ມສາຂາ',`<form data-form="staff-create-location"><label>ຊື່ສາຂາ<input name="name" required maxlength="100"></label><label>ລະຫັດສາຂາ<input name="code" required maxlength="32" pattern="[A-Za-z0-9]+" placeholder="MAIN"></label>
+ ${formWarning}<button type="submit" class="btn primary">ສ້າງສາຂາ</button></form>`);
+}
+async function createStaffLocation(data){
+ mutationHint();const name=String(data.get('name')||'').trim();if(!name)throw new Error('ກະລຸນາໃສ່ຊື່ສາຂາ');
+ await orgQuery('/locations',{method:'POST',body:{name,code:String(data.get('code')||'').trim(),timezone:'Asia/Vientiane',defaultPaymentTiming:'POSTPAY'}});
+ state.notice='ເພີ່ມສາຂາແລ້ວ';await refreshStaff();
+}
+function showRevokeInvite(id){
+ const row=staffData?.invites.find(x=>x.id===id);if(!row||row.status!=='PENDING')return;
+ showDialog('ຢືນຢັນຍົກເລີກຄຳເຊີນ',`<form data-form="staff-revoke-invite" data-id="${esc(id)}"><p>ລິ້ງຂອງ ${esc(row.email)} ຈະໃຊ້ບໍ່ໄດ້ອີກ.</p>${formWarning}<button type="submit" class="btn danger">ຍົກເລີກຄຳເຊີນ</button></form>`);
+}
+async function revokeStaffInvite(id){
+ mutationHint();await orgQuery('/staff-invitations/'+encodeURIComponent(id),{method:'DELETE'});
+ state.notice='ຍົກເລີກຄຳເຊີນແລ້ວ';await refreshStaff();
+}
+
+function shopSetupCard(){
+ return `<section class="card stack shop-setup"><h2>ກຽມເມນູ ແລະຄົວ</h2><p class="description muted">ຕັ້ງຄ່າລາຍການແທ້ຂອງຮ້ານ. ບໍ່ມີຂໍ້ມູນ Demo.</p><div class="wrap">${button('ເພີ່ມເມນູລາຄາກີບ','staff-menu','primary','menu',state.org.baseCurrency==='LAK'?'':'disabled')}${button('ເພີ່ມສະຖານີຄົວ','staff-station','ghost','kitchen',staffData?.locations?.length?'':'disabled')}</div></section>`;
+}
+function showMenuSetup(){
+ showDialog('ເພີ່ມເມນູລາຄາກີບ',`<form data-form="staff-create-menu"><p class="description">ເປັນເມນູລາຄາດຽວຕໍ່ຈານ ໂດຍບໍ່ຕັ້ງພາສີ ຫຼືສາງ. ບໍ່ປ່ຽນລາຄາເກົ່າ.</p><label>ຊື່ໝວດ<input name="category" required maxlength="72"></label><label>ຊື່ອາຫານ<input name="name" required maxlength="100"></label><label>ລາຄາຕໍ່ຈານ (₭)<input name="price" inputmode="numeric" required maxlength="12" pattern="[0-9]+"></label>
+ ${formWarning}<button class="btn primary" type="submit">ບັນທຶກເມນູ</button></form>`);
+}
+const sameName=(a,b)=>a.normalize('NFC').trim().toLowerCase()===b.normalize('NFC').trim().toLowerCase();
+function uniqueRecord(rows,predicate){
+ const hits=rows.filter(predicate);
+ if(hits.length>1)throw new Error('ພົບຂໍ້ມູນຊ້ຳ. ກວດເມນູກ່ອນບັນທຶກ.');
+ if(hits[0]?.active===false)throw new Error('ພົບຂໍ້ມູນຊື່ດຽວກັນທີ່ປິດຢູ່. ບໍ່ໄດ້ສ້າງຊ້ຳ.');
+ return hits[0];
+}
+async function createMenuSetup(data){
+ mutationHint();
+ if(!state.org?.isOwner||state.org.baseCurrency!=='LAK')throw new Error('ສະເພາະເຈົ້າຂອງຮ້ານທີ່ໃຊ້ LAK.');
+ const category=String(data.get('category')||'').normalize('NFC').trim();
+ const name=String(data.get('name')||'').normalize('NFC').trim();
+ const price=String(data.get('price')||'').trim();
+ if(!category||!name||!/^\d{1,12}$/.test(price)||BigInt(price)<1n)throw new Error('ກວດຊື່ໝວດ, ຊື່ອາຫານ ແລະລາຄາເປັນກີບ.');
+ const get=(path)=>orgQuery('/catalog/'+path);
+ const post=(path,body)=>orgQuery('/catalog/'+path,{method:'POST',body});
+ const [cats,units,lists,products]=await Promise.all([get('categories?search='+encodeURIComponent(category)),get('units'),get('price-lists'),get('products?search='+encodeURIComponent(name))]);
+ let cat=uniqueRecord(cats,x=>sameName(x.name,category));
+ let product=uniqueRecord(products,x=>sameName(x.name,name));
+ if(product&&(!cat||product.categoryId!==cat.id))throw new Error('ພົບເມນູຊື່ນີ້ໃນອີກໝວດ. ໃຊ້ຊື່ອື່ນ.');
+ let unit=uniqueRecord(units,x=>x.code.toUpperCase()==='DISH');
+ let list=uniqueRecord(lists,x=>x.default&&x.active&&x.currency==='LAK');
+ let variant=product?uniqueRecord(await get('variants?productId='+encodeURIComponent(product.id)),x=>sameName(x.name,name)):null;
+ if(list&&variant){
+  const old=(await get('price-list-items?priceListId='+encodeURIComponent(list.id))).find(x=>x.variantId===variant.id);
+  if(old){if(old.active&&micros(old.price)===micros(price)){state.notice='ເມນູນີ້ພ້ອມຂາຍແລ້ວ: '+name;render();return;}throw new Error('ເມນູນີ້ມີລາຄາຢູ່ແລ້ວ. ການເພີ່ມເມນູບໍ່ປ່ຽນລາຄາເກົ່າ.');}
+ }
+ // Look up each named record before creating; retrying an interrupted setup
+ // can recover already saved pieces without repeating successful writes.
+ if(!cat)cat=await post('categories',{name:category});
+ if(!unit&&!variant)unit=await post('units',{code:'DISH',name:'ຈານ',symbol:'ຈານ',precision:0,quantityStep:'1'});
+ if(!list)list=await post('price-lists',{name:'ລາຄາໜ້າຮ້ານ LAK',currency:'LAK',default:true});
+ if(!product)product=await post('products',{name,categoryId:cat.id,type:'PREPARED',taxable:false,trackInventory:false});
+ if(!variant)variant=await post('variants',{name,productId:product.id,unitId:unit.id});
+ await post('price-list-items',{priceListId:list.id,variantId:variant.id,price:BigInt(price).toString(),serviceChargeEligible:false});
+ state.notice='ເມນູພ້ອມຂາຍ: '+name;render();
+}
+function showStationSetup(){
+ if(!staffData?.locations?.length)throw new Error('ຕ້ອງສ້າງສາຂາກ່ອນ.');
+ showDialog('ເພີ່ມສະຖານີຄົວ',`<form data-form="staff-create-station">${choose('ສາຂາ','setup-station-location',staffData.locations,state.location?.id)}<label>ຊື່ຄົວ<input name="name" required maxlength="72"></label><label>ລະຫັດຄົວ<input name="code" required pattern="[A-Za-z0-9]+" maxlength="32" placeholder="HOT"></label>${formWarning}<button class="btn primary" type="submit">ບັນທຶກສະຖານີ</button></form>`);
+}
+async function createStationSetup(data){
+ mutationHint();
+ const locationId=el('setup-station-location').value;
+ const name=String(data.get('name')||'').trim();
+ const code=String(data.get('code')||'').trim().toUpperCase();
+ if(!state.org?.isOwner||!locationId||!name||!code)throw new Error('ກວດຊື່ຄົວ, ລະຫັດ ແລະສາຂາກ່ອນ.');
+ const existing=uniqueRecord(await orgQuery('/kitchen-stations'),x=>x.locationId===locationId&&x.code===code);
+ if(existing&&existing.name!==name)throw new Error('ລະຫັດຄົວນີ້ໃຊ້ແລ້ວ.');
+ if(!existing)await orgQuery('/kitchen-stations',{method:'POST',body:{locationId,name,code}});
+ state.notice='ສະຖານີຄົວພ້ອມໃຊ້: '+name;render();
+}
 boot();

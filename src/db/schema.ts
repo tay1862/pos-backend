@@ -256,6 +256,10 @@ export const invitations = pgTable(
     organizationId: uuid("organization_id")
       .notNull()
       .references(() => organizations.id, { onDelete: "cascade" }),
+    // Snapshot a pre-existing account identity; do not null out the binding if it disappears.
+    targetUserId: uuid("target_user_id"),
+    targetEmployeeId: uuid("target_employee_id"),
+    grantsOwner: boolean("grants_owner").notNull().default(false),
     email: text("email").notNull(),
     tokenHash: text("token_hash").notNull(),
     status: invitationStatus("status").notNull().default("PENDING"),
@@ -267,6 +271,11 @@ export const invitations = pgTable(
   },
   (table) => ({
     tokenUnique: uniqueIndex("invitations_token_hash_unique").on(table.tokenHash),
+    employeeOrgFk: foreignKey({
+      columns: [table.organizationId, table.targetEmployeeId],
+      foreignColumns: [employees.organizationId, employees.id],
+      name: "invitations_org_employee_fk"
+    }).onDelete("cascade"),
     orgEmailIdx: index("invitations_org_email_idx").on(table.organizationId, table.email)
   })
 );

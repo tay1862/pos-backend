@@ -1,4 +1,5 @@
-import { and, asc, count, eq, ilike, inArray, sql } from "drizzle-orm";
+import { timingSafeEqual } from "node:crypto";
+import { and, asc, count, desc, eq, gt, ilike, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   auditLogs,
@@ -19,7 +20,7 @@ import type { AppBindings, AppDependencies } from "../../http/context";
 import { AppError } from "../../infra/errors";
 import { createOpaqueToken, sha256Hex } from "../../infra/crypto";
 import { ownerRolePermissions, platformPermissions } from "../../domain/permissions";
-import { createUser, publicUser } from "../auth/service";
+import { createUser, invitationUrl, publicUser } from "../auth/service";
 import { parseCursor, parseJsonBody } from "../../http/validation";
 import { writeAudit } from "../audit/service";
 import { listEffectiveOrganizationPermissions, requireOrganizationAccess } from "./access";
@@ -28,14 +29,15 @@ import { setRlsContext } from "../../db/rls";
 const bootstrapAdminSchema = z.object({
   email: z.string().email(),
   name: z.string().min(1),
-  password: z.string().min(12)
+  password: z.string().min(12).max(256),
+  bootstrapToken: z.string().max(256).optional()
 });
 
 const createOrganizationSchema = z.object({
   name: z.string().min(1),
   slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,78}[a-z0-9]$/),
-  ownerEmail: z.string().email(),
-  ownerName: z.string().min(1)
+  ownerEmail: z.string().trim().email().max(254).transform((email) => email.toLowerCase()),
+  ownerName: z.string().trim().min(1).max(120)
 });
 
 const updateOrganizationSchema = z.object({
@@ -62,6 +64,13 @@ const createEmployeeSchema = z.object({
   roleIds: z.array(z.string().uuid()).default([])
 });
 
+const staffInvitationSchema = z.object({
+  email: z.string().trim().max(254).email().transform((email) => email.toLowerCase()),
+  displayName: z.string().trim().min(1).max(120),
+  locationIds: z.array(z.string().uuid()).min(1).max(40),
+  roleIds: z.array(z.string().uuid()).min(1).max(20)
+});
+
 const createRoleSchema = z.object({
   name: z.string().min(1),
   description: z.string().optional(),
@@ -70,27 +79,40 @@ const createRoleSchema = z.object({
 
 export async function handleBootstrapAdmin(c: Context<AppBindings>, deps: AppDependencies) {
   const body = await parseJsonBody(c, bootstrapAdminSchema);
+  const expectedToken = deps.config.PLATFORM_BOOTSTRAP_TOKEN;
+  if (!expectedToken && deps.config.NODE_ENV === "production") {
+    throw new AppError("bootstrap_disabled", "Platform bootstrap is not configured", 503);
+  }
+  if (expectedToken || body.bootstrapToken) {
+    const expected = Buffer.from(await sha256Hex(expectedToken ?? ""), "hex");
+    const supplied = Buffer.from(await sha256Hex(body.bootstrapToken ?? ""), "hex");
+    if (!timingSafeEqual(expected, supplied)) {
+      throw new AppError("bootstrap_not_authorized", "Platform bootstrap is not authorized", 403);
+    }
+  }
+  if (body.email.toLowerCase() !== deps.config.PLATFORM_ADMIN_EMAIL.toLowerCase()) {
+    throw new AppError("bootstrap_not_authorized", "Platform bootstrap is not authorized", 403);
+  }
   const db = requireDb(deps);
 
-  if (body.email.toLowerCase() !== deps.config.PLATFORM_ADMIN_EMAIL.toLowerCase()) {
-    throw new AppError("forbidden", "Bootstrap email does not match platform configuration", 403);
-  }
-
-  const [userCount] = await db.select({ value: count() }).from(users);
-  const value = userCount?.value ?? 0;
-  if (Number(value) > 0) {
-    throw new AppError("bootstrap_locked", "Platform admin bootstrap is available only before users exist", 409);
-  }
-
-  const user = await createUser(db, { ...body, platformAdmin: true });
-  await writeAudit(db, {
-    actorUserId: user.id,
-    action: "CREATE",
-    entityType: "platform_admin",
-    entityId: user.id,
-    requestId: c.get("requestId")
+  const user = await db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('pos:initial-platform-bootstrap', 0))`);
+    const [userCount] = await tx.select({ value: count() }).from(users);
+    if (Number(userCount?.value ?? 0) > 0) {
+      throw new AppError("bootstrap_locked", "Platform admin bootstrap is available only before users exist", 409);
+    }
+    const created = await createUser(tx, { email: body.email, name: body.name, password: body.password, platformAdmin: true });
+    await writeAudit(tx, {
+      actorUserId: created.id,
+      action: "CREATE",
+      entityType: "platform_admin",
+      entityId: created.id,
+      requestId: c.get("requestId")
+    });
+    return created;
   });
 
+  c.header("Cache-Control", "no-store");
   return c.json({ data: { user: publicUser(user) } }, 201);
 }
 
@@ -126,32 +148,12 @@ export async function handleCreateOrganization(c: Context<AppBindings>, deps: Ap
     await setRlsContext(tx, { organizationId: organization.id, platformAdmin: true, local: true });
 
     const [ownerUser] = await tx.select().from(users).where(eq(users.email, body.ownerEmail.toLowerCase())).limit(1);
-    const owner =
-      ownerUser ??
-      (await createUser(tx, {
-        email: body.ownerEmail,
-        name: body.ownerName,
-        password: createOpaqueToken(24),
-        platformAdmin: false
-      }));
-
-    const [membership] = await tx
-      .insert(organizationMemberships)
-      .values({
-        organizationId: organization.id,
-        userId: owner.id,
-        isOwner: true
-      })
-      .returning();
-
+    // Access does not exist until the invited identity accepts.
     const [ownerEmployee] = await tx
       .insert(employees)
-      .values({
-        organizationId: organization.id,
-        userId: owner.id,
-        displayName: body.ownerName
-      })
+      .values({ organizationId: organization.id, displayName: body.ownerName, active: false })
       .returning();
+    if (!ownerEmployee) throw new AppError("employee_create_failed", "Unable to reserve the owner profile", 500);
 
     const [ownerRole] = await tx
       .insert(roles)
@@ -163,7 +165,8 @@ export async function handleCreateOrganization(c: Context<AppBindings>, deps: Ap
       })
       .returning();
 
-    if (ownerRole && ownerEmployee) {
+    if (!ownerRole) throw new AppError("role_create_failed", "Unable to create the owner role", 500);
+    {
       await tx
         .insert(rolePermissions)
         .values(ownerRolePermissions.map((permissionCode) => ({ organizationId: organization.id, roleId: ownerRole.id, permissionCode })))
@@ -176,12 +179,16 @@ export async function handleCreateOrganization(c: Context<AppBindings>, deps: Ap
       .values({
         organizationId: organization.id,
         email: body.ownerEmail.toLowerCase(),
+        targetEmployeeId: ownerEmployee.id,
+        targetUserId: ownerUser?.id,
+        grantsOwner: true,
         tokenHash: invitationHash,
         invitedByUserId: actor.userId,
         expiresAt
       })
       .returning();
 
+    if (!invitation) throw new AppError("invitation_create_failed", "Unable to create the owner invitation", 500);
     await writeAudit(tx, {
       organizationId: organization.id,
       actorUserId: actor.userId,
@@ -189,12 +196,13 @@ export async function handleCreateOrganization(c: Context<AppBindings>, deps: Ap
       entityType: "organization",
       entityId: organization.id,
       requestId: c.get("requestId"),
-      metadata: { ownerMembershipId: membership?.id }
+      metadata: { ownerInvitationId: invitation?.id, targetEmployeeId: ownerEmployee.id }
     });
 
     return { organization, invitation };
   });
 
+  c.header("Cache-Control", "no-store");
   return c.json(
     {
       data: {
@@ -203,12 +211,56 @@ export async function handleCreateOrganization(c: Context<AppBindings>, deps: Ap
           id: created.invitation?.id,
           email: body.ownerEmail.toLowerCase(),
           expiresAt,
-          url: `${deps.config.INVITATION_BASE_URL}?token=${invitationToken}`
+          url: invitationUrl(deps.config.INVITATION_BASE_URL, invitationToken)
         }
       }
     },
     201
   );
+}
+
+export async function handleReissueOwnerInvitation(c: Context<AppBindings>, deps: AppDependencies) {
+  const actor = requireActor(c);
+  const db = requireDb(deps);
+  const id = z.string().uuid().safeParse(c.req.param("id"));
+  if (!id.success) throw new AppError("validation_failed", "Organization id must be a UUID", 400);
+  const [platformUser] = await db.select({ platformAdmin: users.platformAdmin }).from(users).where(eq(users.id, actor.userId)).limit(1);
+  if (!platformUser?.platformAdmin) throw new AppError("forbidden", "Platform admin access is required", 403);
+
+  const token = createOpaqueToken();
+  const tokenHash = await sha256Hex(token);
+  const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24 * 7);
+  const invitation = await db.transaction(async (tx) => {
+    const org = id.data;
+    await setRlsContext(tx, { organizationId: org, platformAdmin: false, local: true });
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`retry-owner-invite:${org}`}, 0))`);
+    const [previous] = await tx.select().from(invitations).where(and(
+      eq(invitations.organizationId, org), eq(invitations.grantsOwner, true), isNotNull(invitations.targetEmployeeId)
+    )).orderBy(desc(invitations.createdAt), desc(invitations.id)).limit(1).for("update");
+    if (!previous || !previous.targetEmployeeId) throw new AppError("owner_invitation_not_found", "An owner setup reservation was not found", 404);
+    const [existingOwner] = await tx.select({ id: organizationMemberships.id }).from(organizationMemberships).where(and(
+      eq(organizationMemberships.organizationId, org), eq(organizationMemberships.isOwner, true)
+    )).limit(1);
+    if (previous.status === "ACCEPTED" || existingOwner) throw new AppError("owner_already_active", "Ownership was already activated; invitation cannot be reissued", 409);
+    const [reserved] = await tx.select({ id: employees.id }).from(employees).where(and(
+      eq(employees.organizationId, org), eq(employees.id, previous.targetEmployeeId), eq(employees.active, false), isNull(employees.userId)
+    )).limit(1);
+    if (!reserved) throw new AppError("invitation_grant_unavailable", "The reserved owner profile is no longer available", 409);
+
+    if (previous.status === "PENDING") await tx.update(invitations).set({ status: "REVOKED", revokedAt: new Date() })
+      .where(and(eq(invitations.organizationId, org), eq(invitations.id, previous.id), eq(invitations.status, "PENDING")));
+    const [reissued] = await tx.insert(invitations).values({
+      organizationId: org, targetEmployeeId: reserved.id, targetUserId: previous.targetUserId, grantsOwner: true,
+      invitedByUserId: actor.userId, email: previous.email, tokenHash, expiresAt
+    }).returning({ id: invitations.id, email: invitations.email, expiresAt: invitations.expiresAt });
+    if (!reissued) throw new AppError("invitation_create_failed", "Unable to reissue the owner invitation", 500);
+    await writeAudit(tx, { organizationId: org, actorUserId: actor.userId, action: "CREATE",
+      entityType: "invitation", entityId: reissued.id, requestId: c.get("requestId"), metadata: { replacedInvitationId: previous.id } });
+    return reissued;
+  });
+
+  c.header("Cache-Control", "no-store");
+  return c.json({ data: { ...invitation, url: invitationUrl(deps.config.INVITATION_BASE_URL, token) } }, 201);
 }
 
 export async function handleMe(c: Context<AppBindings>, deps: AppDependencies) {
@@ -235,7 +287,7 @@ export async function handleMyOrganizations(c: Context<AppBindings>, deps: AppDe
       })
       .from(organizationMemberships)
       .innerJoin(organizations, eq(organizations.id, organizationMemberships.organizationId))
-      .where(eq(organizationMemberships.userId, actor.userId))
+      .where(and(eq(organizationMemberships.userId, actor.userId), eq(organizationMemberships.status, "ACTIVE")))
       .orderBy(asc(organizations.name));
   });
 
@@ -388,6 +440,126 @@ export async function handleCreateEmployee(c: Context<AppBindings>, deps: AppDep
   });
 
   return c.json({ data: created }, 201);
+}
+
+export async function handleDeactivateEmployee(c: Context<AppBindings>, deps: AppDependencies) {
+  const db = requireDb(deps);
+  const access = await requireOrganizationAccess(c, db, "employees.manage");
+  if (!access.isOwner) throw new AppError("owner_required", "Only the organization owner can deactivate staff", 403);
+  const id = z.string().uuid().safeParse(c.req.param("id"));
+  if (!id.success) throw new AppError("validation_failed", "Employee id must be a UUID", 400);
+  const { reason } = await parseJsonBody(c, z.object({ reason: z.string().trim().min(1).max(240) }));
+  const result = await db.transaction(async (tx) => {
+    const [employee] = await tx.select().from(employees).where(and(
+      eq(employees.organizationId, access.organizationId), eq(employees.id, id.data)
+    )).limit(1).for("update");
+    if (!employee || !employee.userId) throw new AppError("employee_not_found", "Linked employee was not found", 404);
+
+    const membershipFilter = and(eq(organizationMemberships.organizationId, access.organizationId),
+      eq(organizationMemberships.userId, employee.userId));
+    const [membership] = await tx.select().from(organizationMemberships).where(membershipFilter).limit(1).for("update");
+    if (!membership) throw new AppError("employee_not_found", "Employee membership was not found", 404);
+    if (membership.isOwner) throw new AppError("owner_protected", "Organization owners cannot be deactivated through staff management", 409);
+    if (!employee.active && membership.status === "SUSPENDED") return { id: employee.id, active: false };
+
+    await tx.update(organizationMemberships).set({ status: "SUSPENDED", updatedAt: new Date() }).where(membershipFilter);
+    await tx.update(employees).set({ active: false, updatedAt: new Date(), version: sql`${employees.version} + 1` }).where(and(
+      eq(employees.organizationId, access.organizationId), eq(employees.id, employee.id)
+    ));
+    await writeAudit(tx, { organizationId: access.organizationId, actorUserId: access.actor.userId, action: "REVOKE",
+      entityType: "employee", entityId: employee.id, requestId: c.get("requestId"),
+      metadata: { membershipId: membership.id, reason } });
+    return { id: employee.id, active: false };
+  });
+  return c.json({ data: result });
+}
+
+export async function handleCreateStaffInvitation(c: Context<AppBindings>, deps: AppDependencies) {
+  const db = requireDb(deps);
+  const access = await requireOrganizationAccess(c, db, "employees.manage");
+  if (!access.isOwner) throw new AppError("owner_required", "Only the organization owner can invite staff", 403);
+  const body = await parseJsonBody(c, staffInvitationSchema);
+  if (new Set(body.locationIds).size !== body.locationIds.length || new Set(body.roleIds).size !== body.roleIds.length) {
+    throw new AppError("duplicate_assignment", "Location and role assignments must be unique", 400);
+  }
+
+  const token = createOpaqueToken();
+  const tokenHash = await sha256Hex(token);
+  const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24 * 7);
+  const id = await db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`staff-invite:${access.organizationId}:${body.email}`}, 0))`);
+    const [pending] = await tx.select({ id: invitations.id }).from(invitations).where(and(
+      eq(invitations.organizationId, access.organizationId), eq(invitations.email, body.email),
+      eq(invitations.status, "PENDING"), gt(invitations.expiresAt, new Date())
+    )).limit(1);
+    if (pending) throw new AppError("invitation_pending", "Revoke the pending invitation before creating another one", 409);
+
+    const [targetUser] = await tx.select({ id: users.id }).from(users).where(eq(users.email, body.email)).limit(1);
+    if (targetUser) {
+      const [membership] = await tx.select({ id: organizationMemberships.id }).from(organizationMemberships).where(and(
+        eq(organizationMemberships.organizationId, access.organizationId), eq(organizationMemberships.userId, targetUser.id)
+      )).limit(1);
+      const [employee] = await tx.select({ id: employees.id }).from(employees).where(and(eq(employees.organizationId, access.organizationId), eq(employees.userId, targetUser.id))).limit(1);
+      if (membership || employee) throw new AppError("staff_already_linked", "This account already has a profile or membership in this organization", 409);
+    }
+
+    const assignedLocations = await tx.select({ id: locations.id }).from(locations).where(and(
+      eq(locations.organizationId, access.organizationId), eq(locations.active, true), inArray(locations.id, body.locationIds)
+    ));
+    if (assignedLocations.length !== body.locationIds.length) throw new AppError("location_not_found", "Assign only active locations from this organization", 400);
+    const assignedRoles = await tx.select({ id: roles.id }).from(roles).where(and(
+      eq(roles.organizationId, access.organizationId), eq(roles.system, false), inArray(roles.id, body.roleIds)
+    ));
+    if (assignedRoles.length !== body.roleIds.length) throw new AppError("role_not_found", "Assign only staff roles from this organization", 400);
+
+    const [employee] = await tx.insert(employees).values({ organizationId: access.organizationId, displayName: body.displayName, active: false }).returning();
+    if (!employee) throw new AppError("employee_create_failed", "Unable to reserve the staff profile", 500);
+    await tx.insert(employeeLocations).values(body.locationIds.map((locationId) => ({ organizationId: access.organizationId, employeeId: employee.id, locationId })));
+    await tx.insert(employeeRoles).values(body.roleIds.map((roleId) => ({ organizationId: access.organizationId, employeeId: employee.id, roleId })));
+    const [invitation] = await tx.insert(invitations).values({
+      organizationId: access.organizationId, targetEmployeeId: employee.id, targetUserId: targetUser?.id,
+      email: body.email, tokenHash, invitedByUserId: access.actor.userId, expiresAt
+    }).returning({ id: invitations.id });
+    if (!invitation) throw new AppError("invitation_create_failed", "Unable to create the invitation", 500);
+    await writeAudit(tx, {
+      organizationId: access.organizationId, actorUserId: access.actor.userId, action: "CREATE",
+      entityType: "invitation", entityId: invitation.id, requestId: c.get("requestId"),
+      metadata: { targetEmployeeId: employee.id, roleIds: body.roleIds, locationIds: body.locationIds }
+    });
+    return invitation.id;
+  });
+
+  c.header("Cache-Control", "no-store");
+  return c.json({ data: { id, email: body.email, expiresAt, url: invitationUrl(deps.config.INVITATION_BASE_URL, token) } }, 201);
+}
+
+export async function handleListStaffInvitations(c: Context<AppBindings>, deps: AppDependencies) {
+  const db = requireDb(deps);
+  const access = await requireOrganizationAccess(c, db, "employees.manage");
+  if (!access.isOwner) throw new AppError("owner_required", "Only the organization owner can view staff invitations", 403);
+  const rows = await db.select({ id: invitations.id, email: invitations.email, status: invitations.status,
+    expiresAt: invitations.expiresAt, createdAt: invitations.createdAt, acceptedAt: invitations.acceptedAt, revokedAt: invitations.revokedAt })
+    .from(invitations)
+    .where(and(eq(invitations.organizationId, access.organizationId), eq(invitations.grantsOwner, false), isNotNull(invitations.targetEmployeeId)))
+    .orderBy(desc(invitations.createdAt)).limit(100);
+  const now = new Date();
+  return c.json({ data: rows.map((row) => ({ ...row, status: row.status === "PENDING" && row.expiresAt <= now ? "EXPIRED" : row.status })) });
+}
+
+export async function handleRevokeStaffInvitation(c: Context<AppBindings>, deps: AppDependencies) {
+  const db = requireDb(deps);
+  const access = await requireOrganizationAccess(c, db, "employees.manage");
+  if (!access.isOwner) throw new AppError("owner_required", "Only the organization owner can revoke staff invitations", 403);
+  const id = z.string().uuid().safeParse(c.req.param("id"));
+  if (!id.success) throw new AppError("validation_failed", "Invitation id must be a UUID", 400);
+  const [revoked] = await db.update(invitations).set({ status: "REVOKED", revokedAt: new Date() }).where(and(
+    eq(invitations.organizationId, access.organizationId), eq(invitations.id, id.data), eq(invitations.grantsOwner, false), isNotNull(invitations.targetEmployeeId),
+    eq(invitations.status, "PENDING"), isNull(invitations.acceptedAt)
+  )).returning({ id: invitations.id });
+  if (!revoked) throw new AppError("invitation_unavailable", "Pending staff invitation was not found", 404);
+  await writeAudit(db, { organizationId: access.organizationId, actorUserId: access.actor.userId, action: "REVOKE",
+    entityType: "invitation", entityId: revoked.id, requestId: c.get("requestId") });
+  return c.json({ data: { id: revoked.id, status: "REVOKED" } });
 }
 
 export async function handleListPermissions(c: Context<AppBindings>, deps: AppDependencies) {

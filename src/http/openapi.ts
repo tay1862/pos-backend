@@ -85,8 +85,19 @@ export function openApiDocument() {
         post: {
           security: [],
           summary: "Create the first platform admin when no users exist",
+          description: "Requires the configured bootstrapToken when a token is configured. Production requires a bootstrap token.",
+          requestBody: { required: true, content: { "application/json": { schema: {
+            type: "object", required: ["email", "name", "password"],
+            properties: {
+              email: { type: "string", format: "email" },
+              name: { type: "string" },
+              password: { type: "string", minLength: 12, maxLength: 256, writeOnly: true },
+              bootstrapToken: { type: "string", minLength: 32, maxLength: 256, writeOnly: true }
+            }
+          } } } },
           responses: {
             "201": { description: "Platform admin created" },
+            "403": { description: "Bootstrap secret or email is not authorized" },
             "409": { description: "Bootstrap is locked" }
           }
         }
@@ -94,11 +105,24 @@ export function openApiDocument() {
       "/auth/login": { post: { security: [], summary: "Create a revocable session", responses: { "200": { description: "Logged in" } } } },
       "/auth/accept-invitation": {
         post: {
-          security: [],
-          summary: "Accept a one-time owner or staff invitation",
+          security: [{}, { cookieSession: [] }, { bearerSession: [] }],
+          summary: "Accept an email-bound, one-time owner or staff invitation",
+          description: "An unregistered recipient sets a name and password, then signs in separately. An existing account must be signed in as the invited identity; its credentials are never changed by accepting an invitation.",
+          requestBody: { required: true, content: { "application/json": { schema: {
+            type: "object", required: ["token", "email"],
+            properties: {
+              token: { type: "string", minLength: 64, maxLength: 64 },
+              email: { type: "string", format: "email" },
+              name: { type: "string", minLength: 1, maxLength: 120 },
+              password: { type: "string", minLength: 12, maxLength: 256, writeOnly: true }
+            }
+          } } } },
           responses: {
-            "200": { description: "Invitation accepted" },
-            "409": { description: "Invitation already used or revoked" },
+            "200": { description: "Invitation accepted; no new session is created" },
+            "400": { description: "A new account needs a name and password" },
+            "401": { description: "Sign in as the existing invited account" },
+            "404": { description: "Invalid invitation token or email" },
+            "409": { description: "Invitation was consumed, revoked, or its assigned identity/scope is no longer valid" },
             "410": { description: "Invitation expired" }
           }
         }
@@ -109,7 +133,14 @@ export function openApiDocument() {
       "/auth/sessions/{id}": { delete: { summary: "Revoke another session", responses: { "200": { description: "Revoked" } } } },
       "/me": { get: { summary: "Current user profile", responses: { "200": { description: "Profile" } } } },
       "/organizations": { get: { summary: "Current user's organizations", responses: { "200": { description: "Organizations" } } } },
-      "/platform/organizations": { post: { summary: "Platform admin creates an organization and owner invitation", responses: { "201": { description: "Organization created" } } } },
+      "/platform/organizations": { post: { summary: "Platform admin creates an organization and reserves an owner invitation", description: "No login or owner membership is created until the invited identity accepts. The URL carries the token in a fragment and is returned only at creation.", responses: { "201": { description: "Organization created" } } } },
+      "/platform/organizations/{id}/owner-invitations": {
+        parameters: [{ name: "id", in: "path", required: true, schema: { type: "string", format: "uuid" } }],
+        post: {
+          summary: "Reissue a pending owner invitation for the same identity (platform admin only)",
+          responses: { "201": { description: "Fresh one-use URL; earlier URL revoked" }, "403": { description: "Platform admin access required" }, "409": { description: "Owner was already activated or reservation is no longer valid" } }
+        }
+      },
       "/organization": {
         get: { summary: "Read selected organization and effective role grants", responses: { "200": { description: "Organization fields plus data.permissions (effective permission codes for the caller)" } } },
         patch: { summary: "Update selected organization with version check", responses: { "200": { description: "Organization updated" }, "409": { description: "Version conflict" } } }
@@ -121,6 +152,50 @@ export function openApiDocument() {
       "/employees": {
         get: { summary: "List employees for selected organization", responses: { "200": { description: "Employees" } } },
         post: { summary: "Create employee", responses: { "201": { description: "Employee created" } } }
+      },
+      "/employees/{id}/deactivate": {
+        parameters: [
+          { $ref: "#/components/parameters/OrganizationHeader" },
+          { name: "id", in: "path", required: true, schema: { type: "string", format: "uuid" } }
+        ],
+        post: {
+          summary: "Deactivate staff access for this organization (owner only)",
+          description: "The employee loses access to this organization without changing their password or other organizations.",
+          requestBody: { required: true, content: { "application/json": { schema: {
+            type: "object", required: ["reason"], properties: { reason: { type: "string", minLength: 1, maxLength: 240 } }
+          } } } },
+          responses: { "200": { description: "Employee access suspended" }, "403": { description: "Owner access required" }, "409": { description: "Organization owners are protected" } }
+        }
+      },
+      "/staff-invitations": {
+        parameters: [{ $ref: "#/components/parameters/OrganizationHeader" }],
+        get: {
+          summary: "List staff invitation status (owner only)",
+          responses: { "200": { description: "Invitation metadata; never returns URLs or tokens" }, "403": { description: "Owner access required" } }
+        },
+        post: {
+          summary: "Reserve a staff profile and create a one-use invite (owner only)",
+          requestBody: { required: true, content: { "application/json": { schema: {
+            type: "object", required: ["email", "displayName", "locationIds", "roleIds"],
+            properties: {
+              email: { type: "string", format: "email" },
+              displayName: { type: "string", minLength: 1, maxLength: 120 },
+              locationIds: { type: "array", minItems: 1, items: { type: "string", format: "uuid" } },
+              roleIds: { type: "array", minItems: 1, items: { type: "string", format: "uuid" } }
+            }
+          } } } },
+          responses: { "201": { description: "Invitation id, email, expiration and one-time share URL" }, "403": { description: "Owner access required" }, "409": { description: "Recipient already linked or has a pending invitation" } }
+        }
+      },
+      "/staff-invitations/{id}": {
+        parameters: [
+          { $ref: "#/components/parameters/OrganizationHeader" },
+          { name: "id", in: "path", required: true, schema: { type: "string", format: "uuid" } }
+        ],
+        delete: {
+          summary: "Revoke an unaccepted staff invitation (owner only)",
+          responses: { "200": { description: "Invitation revoked" }, "403": { description: "Owner access required" }, "404": { description: "No pending invitation in this organization" } }
+        }
       },
       "/permissions": { get: { summary: "List permission codes", responses: { "200": { description: "Permissions" } } } },
       "/roles": {

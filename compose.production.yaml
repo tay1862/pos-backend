@@ -1,9 +1,7 @@
 services:
   postgres:
-    image: postgres:16.4-alpine
+    image: postgres:16.16-alpine
     restart: unless-stopped
-    env_file:
-      - .env.production
     environment:
       POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
@@ -19,6 +17,7 @@ services:
       timeout: 5s
       retries: 12
   backend:
+    image: ${SUPSON_IMAGE:-supson-pos:release-local}
     build:
       context: .
       dockerfile: Dockerfile
@@ -30,21 +29,34 @@ services:
       DATABASE_SSL: ${DATABASE_SSL:-false}
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
       APP_ORIGIN: ${APP_ORIGIN:?APP_ORIGIN is required}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
       SESSION_COOKIE_NAME: ${SESSION_COOKIE_NAME:-pos_session}
       PLATFORM_ADMIN_EMAIL: ${PLATFORM_ADMIN_EMAIL:?PLATFORM_ADMIN_EMAIL is required}
+      PLATFORM_BOOTSTRAP_TOKEN: ${PLATFORM_BOOTSTRAP_TOKEN:?PLATFORM_BOOTSTRAP_TOKEN is required}
       INVITATION_BASE_URL: ${INVITATION_BASE_URL:?INVITATION_BASE_URL is required}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     depends_on:
       postgres:
         condition: service_healthy
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${BACKEND_LOOPBACK_PORT:-3000}:${PORT:-3000}"
     healthcheck:
-      test: ["CMD-SHELL", "bun -e \"fetch('http://127.0.0.1:3000/api/v1/health').then(r => { if (!r.ok) process.exit(1) })\""]
+      test: ["CMD-SHELL", "bun -e \"fetch('http://127.0.0.1:' + process.env.PORT + '/api/v1/health').then(r => { if (!r.ok) process.exit(1) })\""]
       interval: 10s
       timeout: 5s
       retries: 6
       start_period: 20s
+
+  migrate:
+    image: ${SUPSON_IMAGE:-supson-pos:release-local}
+    pull_policy: never
+    profiles: ["release"]
+    environment:
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:?MIGRATION_DATABASE_URL is required for release migrations}
+    command: ["bun", "run", "db:migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
 
 volumes:
   postgres_data:

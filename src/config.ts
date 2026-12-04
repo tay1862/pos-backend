@@ -15,8 +15,20 @@ const envSchema = z.object({
   CORS_ORIGINS: z.string().default(""),
   SESSION_COOKIE_NAME: z.string().min(1).default("pos_session"),
   PLATFORM_ADMIN_EMAIL: z.string().email(),
+  PLATFORM_BOOTSTRAP_TOKEN: z.preprocess(
+    (input) => input === "" ? undefined : input,
+    z.string().min(32).max(256)
+      .refine((token) => !/^change[_ -]?me/i.test(token) && !/\s/.test(token), {
+        message: "Set a random bootstrap token instead of a placeholder or whitespace"
+      })
+      .optional()
+  ),
   INVITATION_BASE_URL: z.string().url(),
   LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info")
+}).superRefine((config, ctx) => {
+  if (config.NODE_ENV === "production" && !config.PLATFORM_BOOTSTRAP_TOKEN) {
+    ctx.addIssue({ code: "custom", path: ["PLATFORM_BOOTSTRAP_TOKEN"], message: "A bootstrap token is required in production" });
+  }
 });
 
 export type AppConfig = z.infer<typeof envSchema>;

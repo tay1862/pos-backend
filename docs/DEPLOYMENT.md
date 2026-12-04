@@ -33,13 +33,19 @@ Do not let every replica run migrations on boot.
 Copy `.env.production.example` to `.env.production`, replace every `CHANGE_ME` value,
 and set `APP_ORIGIN` to the HTTPS origin that will be used by the frontend. Keep the
 file mode at `0600`; it contains database credentials.
+Generate a distinct `PLATFORM_BOOTSTRAP_TOKEN` with `openssl rand -hex 32` and
+keep it private. Make the initial setup call through the loopback listener or
+TLS, and pass the token as `bootstrapToken` in the admin bootstrap request.
+Do not put it in the URL, a ticket, terminal history, or chat. Leave setup
+credentials out of the migration container and never share an owner activation URL publicly.
 
 ```bash
 cp .env.production.example .env.production
 chmod 600 .env.production
-docker compose --env-file .env.production -f compose.production.yaml config
-docker compose --env-file .env.production -f compose.production.yaml up -d postgres
-docker compose --env-file .env.production -f compose.production.yaml run --rm backend bun run db:migrate
+docker compose --env-file .env.production -f compose.production.yaml config --quiet
+docker compose --env-file .env.production -f compose.production.yaml build backend
+docker compose --env-file .env.production -f compose.production.yaml up -d --wait postgres
+docker compose --env-file .env.production -f compose.production.yaml --profile release run --rm -T migrate
 docker compose --env-file .env.production -f compose.production.yaml up -d backend
 curl -fsS http://127.0.0.1:3000/api/v1/health
 curl -fsS http://127.0.0.1:3000/api/v1/ready
@@ -49,6 +55,15 @@ The production compose file binds the backend to loopback so a reverse proxy can
 terminate TLS. Add Caddy or another TLS proxy before exposing the API to the public
 internet. The PostgreSQL data volume must be backed up before upgrades; never remove
 the volume as part of a normal deploy.
+
+### Isolated staging before a restaurant pilot
+
+Use a separate checkout, separate credentials, a dedicated staging domain, and
+`--project-name supson-staging` on every Compose command above. Set
+`BACKEND_LOOPBACK_PORT=3100` in staging and reverse-proxy only the staging
+domain to 127.0.0.1:3100. Set a distinct `SUPSON_IMAGE` tag for concurrent
+releases and verify both HTTPS `/api/v1/ready` and `/pos/`. Do not point staging
+at a production database, reuse production secrets, or copy customer data to staging.
 
 ### Caddy reverse proxy
 
@@ -73,8 +88,12 @@ curl -fsS https://kanghan.site/api/v1/health
 curl -fsS https://kanghan.site/api/v1/ready
 ```
 
+The one-shot `migrate` service uses the migration database credentials; the
+running `backend` container has only the runtime credentials. Do not print the
+expanded Compose configuration in CI logs.
+
 Set `APP_ORIGIN=https://kanghan.site` and
-`INVITATION_BASE_URL=https://kanghan.site/invitations` in the production env file
+`INVITATION_BASE_URL=https://kanghan.site/pos/` in the production env file
 before recreating the backend container. Keep the backend bound to loopback so it
 cannot bypass the TLS proxy.
 

@@ -4,6 +4,12 @@ export class ApiError extends Error {
 const messages={
  invalid_credentials:'ອີເມວ ຫຼື ລະຫັດບໍ່ຖືກ',
  forbidden:'ບັນຊີນີ້ບໍ່ມີສິດເຮັດລາຍການ',
+ invalid_invitation:'ຄຳເຊີນບໍ່ຖືກ ຫຼືບໍ່ກົງກັບອີເມວ',
+ invitation_unavailable:'ຄຳເຊີນຖືກໃຊ້ແລ້ວ ຫຼືຖືກຍົກເລີກ',
+ invitation_expired:'ຄຳເຊີນໝົດອາຍຸ. ຂໍລິ້ງໃໝ່ຈາກເຈົ້າຂອງຮ້ານ.',
+ invitation_login_required:'ເຂົ້າບັນຊີທີ່ໃຊ້ອີເມວຮັບຄຳເຊີນກ່ອນ.',
+ invitation_pending:'ອີເມວນີ້ມີຄຳເຊີນຄ້າງ. ຍົກເລີກອັນເກົ່າກ່ອນສ້າງໃໝ່.',
+ staff_already_linked:'ບັນຊີນີ້ເປັນສະມາຊິກຮ້ານແລ້ວ.',
  unauthenticated:'ກະລຸນາເຂົ້າລະບົບໃໝ່',
  version_conflict:'ຂໍ້ມູນຖືກແກ້ຈາກອີກເຄື່ອງ. ໂຫຼດລ່າສຸດແລ້ວລອງໃໝ່.',
  ticket_has_active_kitchen_jobs:'ຍັງມີອາຫານບໍ່ທັນເສີບ. ກົດເສີບແລ້ວກ່ອນປິດ Ticket.',

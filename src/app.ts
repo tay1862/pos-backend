@@ -110,14 +110,19 @@ import {
   handleCreateLocation,
   handleCreateOrganization,
   handleCreateRole,
+  handleCreateStaffInvitation,
+  handleDeactivateEmployee,
   handleGetOrganization,
   handleListEmployees,
   handleListLocations,
   handleListPermissions,
   handleListRoles,
+  handleListStaffInvitations,
   handleMe,
   handleMyOrganizations,
-  handlePatchOrganization
+  handlePatchOrganization,
+  handleReissueOwnerInvitation,
+  handleRevokeStaffInvitation
 } from "./modules/platform/service";
 
 export function createApp(deps: AppDependencies) {
@@ -186,12 +191,17 @@ export function createApp(deps: AppDependencies) {
   api.get("/me", requireAuth, (c) => handleMe(c, deps));
   api.get("/organizations", requireAuth, (c) => handleMyOrganizations(c, deps));
   api.post("/platform/organizations", requireAuth, (c) => handleCreateOrganization(c, deps));
+  api.post("/platform/organizations/:id/owner-invitations", requireAuth, (c) => handleReissueOwnerInvitation(c, deps));
   api.get("/organization", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleGetOrganization(c, scopedDeps)));
   api.patch("/organization", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handlePatchOrganization(c, scopedDeps)));
   api.get("/locations", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleListLocations(c, scopedDeps)));
   api.post("/locations", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleCreateLocation(c, scopedDeps)));
   api.get("/employees", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleListEmployees(c, scopedDeps)));
   api.post("/employees", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleCreateEmployee(c, scopedDeps)));
+  api.post("/employees/:id/deactivate", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleDeactivateEmployee(c, scopedDeps)));
+  api.post("/staff-invitations", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleCreateStaffInvitation(c, scopedDeps)));
+  api.get("/staff-invitations", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleListStaffInvitations(c, scopedDeps)));
+  api.delete("/staff-invitations/:id", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleRevokeStaffInvitation(c, scopedDeps)));
   api.get("/permissions", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleListPermissions(c, scopedDeps)));
   api.get("/roles", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleListRoles(c, scopedDeps)));
   api.post("/roles", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleCreateRole(c, scopedDeps)));

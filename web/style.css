@@ -36,3 +36,8 @@ dialog{border:1px solid var(--line);border-radius:1.6rem;padding:1rem;background
 .mini-cart{position:fixed;z-index:2;left:1rem;right:1rem;bottom:calc(4.6rem + env(safe-area-inset-bottom));gap:.6rem;border-radius:1.05rem;box-shadow:0 7px 24px #38274661;min-height:52px}
 .mini-cart strong{margin-left:auto}.mini-cart:focus-visible{outline-color:#7653bf}.cart:focus{outline:2px solid #7653bf;outline-offset:2px}
 @media(min-width:940px){.mini-cart{display:none}}
+.staff-columns{display:grid;gap:1rem}
+.staff-columns .card{align-content:start}
+@media(min-width:760px){.staff-columns{grid-template-columns:minmax(0,1.2fr) minmax(0,1fr)}}
+.shop-setup{margin-top:1rem}
+.receipt-copy{width:100%;border:1px solid var(--line);border-radius:.8rem;padding:.65rem;color:var(--ink);background:var(--white);font:inherit}

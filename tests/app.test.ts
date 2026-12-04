@@ -140,6 +140,56 @@ describe("foundation app", () => {
 });
 
 describe("configuration", () => {
+  test("production requires a configured bootstrap secret", () => {
+    expect(() => loadConfig({ ...process.env,
+      NODE_ENV: "production", DATABASE_URL: config.DATABASE_URL,
+      APP_ORIGIN: config.APP_ORIGIN, PLATFORM_ADMIN_EMAIL: config.PLATFORM_ADMIN_EMAIL,
+      INVITATION_BASE_URL: config.INVITATION_BASE_URL, PLATFORM_BOOTSTRAP_TOKEN: undefined
+    })).toThrow("PLATFORM_BOOTSTRAP_TOKEN");
+  });
+
+  test("production rejects the example bootstrap placeholder without exposing its value", () => {
+    const example = "CHANGE_ME_GENERATE_RANDOM_BOOTSTRAP_TOKEN";
+    let message = "";
+    try {
+      loadConfig({
+        NODE_ENV: "production", DATABASE_URL: config.DATABASE_URL,
+        APP_ORIGIN: config.APP_ORIGIN, PLATFORM_ADMIN_EMAIL: config.PLATFORM_ADMIN_EMAIL,
+        INVITATION_BASE_URL: config.INVITATION_BASE_URL, PLATFORM_BOOTSTRAP_TOKEN: example
+      });
+    } catch (error) {
+      message = String(error);
+    }
+    expect(message).toContain("PLATFORM_BOOTSTRAP_TOKEN");
+    expect(message).not.toContain(example);
+  });
+
+  test("bootstrap without a matching secret is denied before touching the database", async () => {
+    const token = "only-a-testing-bootstrap-secret-value-2026";
+    const strict = loadConfig({
+      NODE_ENV: "production", DATABASE_URL: config.DATABASE_URL,
+      APP_ORIGIN: config.APP_ORIGIN, PLATFORM_ADMIN_EMAIL: config.PLATFORM_ADMIN_EMAIL,
+      INVITATION_BASE_URL: config.INVITATION_BASE_URL, PLATFORM_BOOTSTRAP_TOKEN: token
+    });
+    const app = createApp({ config: strict, logger });
+    const body = { email: config.PLATFORM_ADMIN_EMAIL, name: "Synthetic admin", password: "not-a-real-password" };
+    for (const fields of [{}, { bootstrapToken: "not-the-bootstrap-secret" }]) {
+      const response = await app.request("/api/v1/platform/bootstrap-admin", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...body, ...fields })
+      });
+      const payload = await response.text();
+      expect(response.status).toBe(403);
+      expect(payload).not.toContain(token);
+      expect(payload).not.toContain("not-the-bootstrap-secret");
+    }
+    // With the correct secret, the guard passes and the next control is database availability.
+    const accepted = await app.request("/api/v1/platform/bootstrap-admin", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...body, bootstrapToken: token })
+    });
+    expect(accepted.status).toBe(503);
+    expect(await accepted.text()).not.toContain(token);
+  });
+
   test("invalid environment stops startup without secret values", () => {
     expect(() =>
       loadConfig({

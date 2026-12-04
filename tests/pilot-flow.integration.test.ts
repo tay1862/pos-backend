@@ -3,10 +3,7 @@ import { Hono } from "hono";
 import { createApp } from "../src/app";
 import { loadConfig } from "../src/config";
 import { createDatabase } from "../src/db";
-import { organizationMemberships } from "../src/db/schema";
-import { setRlsContext } from "../src/db/rls";
 import type { Logger } from "../src/infra/logger";
-import { createUser } from "../src/modules/auth/service";
 import { pilotWebAssets } from "../src/web";
 
 const url = process.env.SUPSON_PILOT_DATABASE_URL;
@@ -66,32 +63,25 @@ if (!url) {
       await request("/ready");
       await request("/platform/bootstrap-admin", { body: { email: adminEmail, name: "Platform QA", password }, status: 201 });
       const admin = await login(adminEmail);
-      // Fixture workaround: organization creation currently provisions a random owner
-      // password before invitation acceptance, which requires an authenticated existing user.
-      await createUser(db, { email: ownerEmail, name: "Owner QA", password, platformAdmin: false });
-      const owner = await login(ownerEmail);
       const org = (await request<{ organization: { id: string }; ownerInvitation: { url: string } }>("/platform/organizations", {
         auth: admin, body: { name: "Supson pilot QA", slug: "supson-pilot-qa", ownerEmail, ownerName: "Owner QA" }, status: 201
       })).data;
       organizationId = org.organization.id;
-      const token = new URL(org.ownerInvitation.url).searchParams.get("token");
-      if (!token) throw new Error("No organization owner invitation");
-      await request("/auth/accept-invitation", { auth: owner, body: { token, name: "Owner QA", password } });
+      async function activate(url: string, email: string, name: string) {
+        const token = new URLSearchParams(new URL(url).hash.slice(1)).get("token");
+        if (!token) throw new Error("No pilot account invitation token");
+        await request("/auth/accept-invitation", { body: { token, email, name, password } });
+        return login(email);
+      }
+      const owner = await activate(org.ownerInvitation.url, ownerEmail, "Owner QA");
       const create = async <T>(path: string, body: object) => (await request<T>(path, { auth: owner, body, status: 201 })).data;
       const location = await create<Versioned>("/locations", { name: "Kanghan test", code: "main" });
 
       async function staff(name: string, permissionCodes: string[]) {
         const email = `${name.toLowerCase()}@supson-pilot.example`;
-        // Fixture only: the MVP has no employee invitation endpoint. Use actual authentication
-        // and employee/role endpoints after seeding the user and tenant membership.
-        await db.transaction(async (tx) => {
-          await setRlsContext(tx, { organizationId, platformAdmin: false, local: true });
-          const user = await createUser(tx, { email, name, password, platformAdmin: false });
-          await tx.insert(organizationMemberships).values({ organizationId, userId: user.id });
-        });
         const role = await create<Versioned>("/roles", { name, permissionCodes });
-        await create("/employees", { displayName: name, email, locationIds: [location.id], roleIds: [role.id] });
-        return login(email);
+        const invite = await create<{ url: string }>("/staff-invitations", { displayName: name, email, locationIds: [location.id], roleIds: [role.id] });
+        return activate(invite.url, email, name);
       }
 
       const waiter = await staff("Waiter", ["catalog.view", "tickets.create", "tickets.view", "tickets.update", "kitchen.dispatch", "kitchen.view", "kitchen.serve"]);
