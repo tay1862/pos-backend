@@ -21,6 +21,7 @@ import {
   refunds,
   taxRates,
   ticketCounters,
+  ticketStatus,
   tickets
 } from "../../db/schema";
 import { AppError } from "../../infra/errors";
@@ -35,17 +36,22 @@ import { businessDateForTimezone } from "../../domain/business-date";
 
 const decimalString = z.string().refine(isPositiveDecimalString, "Value must be greater than zero");
 
+const ticketLabel = z.string().trim().min(1).max(120);
+
 const createTicketSchema = z.object({
   locationId: z.string().uuid(),
-  label: z.string().optional(),
+  label: ticketLabel.optional(),
   customerName: z.string().optional(),
   assignedEmployeeId: z.string().uuid().optional(),
   paymentTiming: z.enum(["PREPAY", "POSTPAY"]).optional(),
   context: z.enum(["DINE_IN", "TAKEAWAY", "RETAIL", "WHOLESALE"]).default("DINE_IN")
+}).refine((ticket) => ticket.context !== "DINE_IN" || ticket.label !== undefined, {
+  path: ["label"],
+  message: "Enter a name for the dine-in ticket"
 });
 
 const updateTicketSchema = z.object({
-  label: z.string().optional(),
+  label: ticketLabel.optional(),
   customerName: z.string().optional(),
   assignedEmployeeId: z.string().uuid().optional(),
   paymentTiming: z.enum(["PREPAY", "POSTPAY"]).optional(),
@@ -78,15 +84,22 @@ const stateChangeSchema = z.object({
   version: z.number().int().positive()
 });
 
+const listTicketsQuery = z.object({
+  status: z.enum(ticketStatus.enumValues).optional(),
+  locationId: z.string().uuid().optional()
+});
+
 export async function listTickets(c: Context<AppBindings>, deps: AppDependencies) {
   const db = requireDb(deps);
   const access = await requireOrganizationAccess(c, db, "tickets.view");
-  const url = new URL(c.req.url);
-  const status = url.searchParams.get("status");
+  const query = listTicketsQuery.safeParse(c.req.query());
+  if (!query.success) throw new AppError("validation_failed", "Invalid Ticket filter", 400, query.error.issues);
+  const { status, locationId } = query.data;
+  if (locationId) await requireLocationAccess(db, access, locationId);
   const rows = await db
     .select()
     .from(tickets)
-    .where(and(eq(tickets.organizationId, access.organizationId), status ? eq(tickets.status, status as never) : undefined, access.isOwner ? undefined : inArray(tickets.locationId, access.locationIds)))
+    .where(and(eq(tickets.organizationId, access.organizationId), status ? eq(tickets.status, status) : undefined, locationId ? eq(tickets.locationId, locationId) : undefined, access.isOwner ? undefined : inArray(tickets.locationId, access.locationIds)))
     .orderBy(desc(tickets.createdAt))
     .limit(100);
 
@@ -98,8 +111,13 @@ export async function createTicket(c: Context<AppBindings>, deps: AppDependencie
   const access = await requireOrganizationAccess(c, db, "tickets.create");
   const body = await parseJsonBody(c, createTicketSchema);
   await requireLocationAccess(db, access, body.locationId);
+  const idempotency = c.req.header("Idempotency-Key")
+    ? await readIdempotency(c, db, access, `ticket.create:${body.locationId}`, body)
+    : undefined;
+  if (idempotency?.replay) return c.json(idempotency.replay.body, idempotency.replay.status as 200);
 
   const created = await db.transaction(async (tx) => {
+    if (idempotency) await reserveIdempotency(tx, access, idempotency);
     const [location] = await tx
       .select()
       .from(locations)
@@ -148,7 +166,9 @@ export async function createTicket(c: Context<AppBindings>, deps: AppDependencie
 
     await writeAudit(tx, auditInput(c, access, "CREATE", "ticket", ticket.id));
 
-    return { ticket, order };
+    const result = { ticket, order };
+    if (idempotency) await completeIdempotency(tx, access, idempotency, 201, { data: result });
+    return result;
   });
 
   return c.json({ data: created }, 201);
@@ -174,7 +194,7 @@ export async function updateTicket(c: Context<AppBindings>, deps: AppDependencie
   const access = await requireOrganizationAccess(c, db, "tickets.update");
   const id = readId(c);
   const body = await parseJsonBody(c, updateTicketSchema);
-  const [ticket] = await db.select({ locationId: tickets.locationId }).from(tickets).where(and(eq(tickets.organizationId, access.organizationId), eq(tickets.id, id), eq(tickets.status, "OPEN"))).limit(1);
+  const [ticket] = await db.select({ locationId: tickets.locationId, label: tickets.label }).from(tickets).where(and(eq(tickets.organizationId, access.organizationId), eq(tickets.id, id), eq(tickets.status, "OPEN"))).limit(1);
   if (!ticket) throw new AppError("ticket_not_found", "Open ticket was not found", 404);
   await requireLocationAccess(db, access, ticket.locationId);
 
@@ -193,7 +213,10 @@ export async function updateTicket(c: Context<AppBindings>, deps: AppDependencie
     .returning();
 
   if (!updated) throw new AppError("version_conflict", "Ticket was changed or is no longer open", 409);
-  await writeAudit(db, auditInput(c, access, "UPDATE", "ticket", id));
+  await writeAudit(db, {
+    ...auditInput(c, access, "UPDATE", "ticket", id),
+    metadata: { locationId: ticket.locationId, ...(ticket.label !== updated.label ? { previousLabel: ticket.label, label: updated.label } : {}) }
+  });
   return c.json({ data: updated });
 }
 
@@ -202,10 +225,17 @@ export async function addOrderItem(c: Context<AppBindings>, deps: AppDependencie
   const access = await requireOrganizationAccess(c, db, "tickets.update");
   const orderId = readId(c);
   const body = await parseJsonBody(c, addOrderItemSchema);
+  await requireOrderLocation(db, access, orderId);
+  const idempotency = c.req.header("Idempotency-Key")
+    ? await readIdempotency(c, db, access, `order.item.create:${orderId}`, body)
+    : undefined;
+  if (idempotency?.replay) return c.json(idempotency.replay.body, idempotency.replay.status as 200);
 
   const created = await db.transaction(async (tx) => {
+    if (idempotency) await reserveIdempotency(tx, access, idempotency);
     const [order] = await tx.select().from(orders).where(and(eq(orders.organizationId, access.organizationId), eq(orders.id, orderId), eq(orders.status, "OPEN"))).limit(1);
     if (!order) throw new AppError("order_not_found", "Open order was not found", 404);
+    await lockAggregate(tx, `ticket:${access.organizationId}:${order.ticketId}`);
     const [ticket] = await tx.select().from(tickets).where(and(eq(tickets.organizationId, access.organizationId), eq(tickets.id, order.ticketId), eq(tickets.status, "OPEN"))).limit(1);
     if (!ticket) throw new AppError("ticket_not_found", "Open ticket was not found", 404);
     await requireLocationAccess(tx as unknown as Database, access, ticket.locationId);
@@ -269,6 +299,7 @@ export async function addOrderItem(c: Context<AppBindings>, deps: AppDependencie
       .returning();
 
     await writeAudit(tx, auditInput(c, access, "CREATE", "order_item", item?.id));
+    if (idempotency) await completeIdempotency(tx, access, idempotency, 201, { data: item });
     return item;
   });
 
@@ -277,24 +308,25 @@ export async function addOrderItem(c: Context<AppBindings>, deps: AppDependencie
 
 export async function createBill(c: Context<AppBindings>, deps: AppDependencies) {
   const db = requireDb(deps);
-  const access = await requireOrganizationAccess(c, db, "tickets.update");
+  const access = await requireOrganizationAccess(c, db, "payments.create");
   const orderId = readId(c);
   const body = await parseJsonBody(c, createBillSchema);
   const billItemIds = body.items.map((item) => item.orderItemId);
   if (new Set(billItemIds).size !== billItemIds.length) throw new AppError("duplicate_bill_items", "An order item may appear only once per bill", 400);
+  await requireOrderLocation(db, access, orderId);
   const idempotencyScope = `bill.create:${orderId}`;
   const idempotency = await readIdempotency(c, db, access, idempotencyScope, { orderId, body });
   if (idempotency.replay) return c.json(idempotency.replay.body, idempotency.replay.status as 200);
 
   const created = await db.transaction(async (tx) => {
-    await reserveIdempotency(tx, access, idempotency, idempotencyScope);
+    await reserveIdempotency(tx, access, idempotency);
     const [order] = await tx.select().from(orders).where(and(eq(orders.organizationId, access.organizationId), eq(orders.id, orderId), eq(orders.status, "OPEN"))).limit(1);
     if (!order) throw new AppError("order_not_found", "Open order was not found", 404);
 
+    await lockAggregate(tx, `ticket:${access.organizationId}:${order.ticketId}`);
     const [ticket] = await tx.select().from(tickets).where(and(eq(tickets.organizationId, access.organizationId), eq(tickets.id, order.ticketId), eq(tickets.status, "OPEN"))).limit(1);
     if (!ticket) throw new AppError("ticket_not_found", "Open ticket was not found", 404);
     await requireLocationAccess(tx as unknown as Database, access, ticket.locationId);
-    await lockAggregate(tx, `ticket:${access.organizationId}:${ticket.id}`);
     const [organization] = await tx.select({ baseCurrency: organizations.baseCurrency, taxEnabled: organizations.taxEnabled }).from(organizations).where(eq(organizations.id, access.organizationId)).limit(1);
     if (!organization) throw new AppError("organization_not_found", "Organization was not found", 404);
 
@@ -366,7 +398,7 @@ export async function createBill(c: Context<AppBindings>, deps: AppDependencies)
 
 export async function issueBill(c: Context<AppBindings>, deps: AppDependencies) {
   const db = requireDb(deps);
-  const access = await requireOrganizationAccess(c, db, "tickets.update");
+  const access = await requireOrganizationAccess(c, db, "payments.create");
   const id = readId(c);
   const updated = await db.transaction(async (tx) => {
     await lockAggregate(tx, `bill:${access.organizationId}:${id}`);
@@ -404,19 +436,20 @@ export async function voidBill(c: Context<AppBindings>, deps: AppDependencies) {
 
 export async function createPayment(c: Context<AppBindings>, deps: AppDependencies) {
   const db = requireDb(deps);
-  const access = await requireOrganizationAccess(c, db, "tickets.update");
+  const access = await requireOrganizationAccess(c, db, "payments.create");
   const billId = readId(c);
   const body = await parseJsonBody(c, paymentSchema);
+  await requireBillLocation(db, access, billId);
   const idempotencyScope = `payment.create:${billId}`;
   const idempotency = await readIdempotency(c, db, access, idempotencyScope, { billId, body });
   if (idempotency.replay) return c.json(idempotency.replay.body, idempotency.replay.status as 200);
 
   const created = await db.transaction(async (tx) => {
-    await reserveIdempotency(tx, access, idempotency, idempotencyScope);
+    await reserveIdempotency(tx, access, idempotency);
+    await lockAggregate(tx, `bill:${access.organizationId}:${billId}`);
     const [bill] = await tx.select().from(bills).where(and(eq(bills.organizationId, access.organizationId), eq(bills.id, billId), eq(bills.status, "ISSUED"))).limit(1);
     if (!bill) throw new AppError("bill_not_found", "Issued bill was not found", 404);
     await requireTicketLocation(tx, access, bill.ticketId);
-    await lockAggregate(tx, `bill:${access.organizationId}:${billId}`);
 
     const paid = await paidAmount(tx, access.organizationId, billId);
     const remaining = subtractDecimal(bill.total, paid);
@@ -447,11 +480,15 @@ export async function createRefund(c: Context<AppBindings>, deps: AppDependencie
   const db = requireDb(deps);
   const access = await requireOrganizationAccess(c, db, "refunds.create");
   const body = await parseJsonBody(c, refundSchema);
+  const [currentPayment] = await db.select({ billId: payments.billId }).from(payments)
+    .where(and(eq(payments.organizationId, access.organizationId), eq(payments.id, body.paymentId))).limit(1);
+  if (!currentPayment) throw new AppError("payment_not_found", "Payment was not found", 404);
+  await requireBillLocation(db, access, currentPayment.billId);
   const idempotency = await readIdempotency(c, db, access, "refund.create", body);
   if (idempotency.replay) return c.json(idempotency.replay.body, idempotency.replay.status as 200);
 
   const created = await db.transaction(async (tx) => {
-    await reserveIdempotency(tx, access, idempotency, "refund.create");
+    await reserveIdempotency(tx, access, idempotency);
     const [payment] = await tx.select().from(payments).where(and(eq(payments.organizationId, access.organizationId), eq(payments.id, body.paymentId))).limit(1);
     if (!payment) throw new AppError("payment_not_found", "Payment was not found", 404);
     const [bill] = await tx.select().from(bills).where(and(eq(bills.organizationId, access.organizationId), eq(bills.id, payment.billId))).limit(1);
@@ -494,6 +531,10 @@ export async function closeTicket(c: Context<AppBindings>, deps: AppDependencies
     const [ticket] = await tx.select().from(tickets).where(and(eq(tickets.organizationId, access.organizationId), eq(tickets.id, id), eq(tickets.version, body.version), eq(tickets.status, "OPEN"))).limit(1);
     if (!ticket) throw new AppError("version_conflict", "Ticket was changed or is no longer open", 409);
     await requireLocationAccess(tx as unknown as Database, access, ticket.locationId);
+
+    const [draftBill] = await tx.select({ id: bills.id }).from(bills)
+      .where(and(eq(bills.organizationId, access.organizationId), eq(bills.ticketId, id), eq(bills.status, "DRAFT"))).limit(1);
+    if (draftBill) throw new AppError("ticket_has_draft_bills", "Issue and settle draft bills before closing the ticket", 409);
 
     const openDue = await ticketOutstanding(tx, access.organizationId, id);
     if (compareDecimals(openDue, "0.000000") > 0) throw new AppError("ticket_has_due", "Ticket still has unpaid issued bills", 409);
@@ -594,26 +635,25 @@ async function readIdempotency(
     }
 
     if (existing.responseStatus && existing.responseBody) {
-      return { key, requestHash, replay: { status: existing.responseStatus, body: existing.responseBody } };
+      return { key, requestHash, scope, replay: { status: existing.responseStatus, body: existing.responseBody } };
     }
 
     throw new AppError("idempotency_key_in_progress", "Idempotent request is already in progress", 409);
   }
 
-  return { key, requestHash };
+  return { key, requestHash, scope };
 }
 
 async function reserveIdempotency(
   db: Pick<ReturnType<typeof requireDb>, "insert">,
   access: { organizationId: string; actor: { userId: string } },
-  idempotency: { key: string; requestHash: string },
-  scope: string
+  idempotency: { key: string; requestHash: string; scope: string }
 ) {
   const [inserted] = await db.insert(idempotencyKeys).values({
     organizationId: access.organizationId,
     userId: access.actor.userId,
     key: idempotency.key,
-    scope,
+    scope: idempotency.scope,
     requestHash: idempotency.requestHash,
     expiresAt: new Date(Date.now() + 1000 * 60 * 60 * 24)
   }).onConflictDoNothing({ target: [idempotencyKeys.organizationId, idempotencyKeys.userId, idempotencyKeys.scope, idempotencyKeys.key] }).returning({ id: idempotencyKeys.id });
@@ -622,6 +662,20 @@ async function reserveIdempotency(
 
 async function lockAggregate(tx: { execute: (query: ReturnType<typeof sql>) => Promise<unknown> }, key: string) {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+}
+
+async function requireOrderLocation(db: Database, access: OrganizationAccess, orderId: string) {
+  const [order] = await db.select({ ticketId: orders.ticketId }).from(orders)
+    .where(and(eq(orders.organizationId, access.organizationId), eq(orders.id, orderId))).limit(1);
+  if (!order) throw new AppError("order_not_found", "Order was not found", 404);
+  await requireTicketLocation(db, access, order.ticketId);
+}
+
+async function requireBillLocation(db: Database, access: OrganizationAccess, billId: string) {
+  const [bill] = await db.select({ ticketId: bills.ticketId }).from(bills)
+    .where(and(eq(bills.organizationId, access.organizationId), eq(bills.id, billId))).limit(1);
+  if (!bill) throw new AppError("bill_not_found", "Bill was not found", 404);
+  await requireTicketLocation(db, access, bill.ticketId);
 }
 
 async function requireTicketLocation(tx: Pick<ReturnType<typeof requireDb>, "select">, access: OrganizationAccess, ticketId: string) {
@@ -633,14 +687,14 @@ async function requireTicketLocation(tx: Pick<ReturnType<typeof requireDb>, "sel
 async function completeIdempotency(
   db: Pick<ReturnType<typeof requireDb>, "update">,
   access: { organizationId: string; actor: { userId: string } },
-  idempotency: { key: string },
+  idempotency: { key: string; scope: string },
   status: number,
   body: Record<string, unknown>
 ) {
   await db
     .update(idempotencyKeys)
     .set({ responseStatus: status, responseBody: body })
-    .where(and(eq(idempotencyKeys.organizationId, access.organizationId), eq(idempotencyKeys.userId, access.actor.userId), eq(idempotencyKeys.key, idempotency.key)));
+    .where(and(eq(idempotencyKeys.organizationId, access.organizationId), eq(idempotencyKeys.userId, access.actor.userId), eq(idempotencyKeys.scope, idempotency.scope), eq(idempotencyKeys.key, idempotency.key)));
 }
 
 async function ticketOutstanding(db: Pick<ReturnType<typeof requireDb>, "select">, organizationId: string, ticketId: string) {

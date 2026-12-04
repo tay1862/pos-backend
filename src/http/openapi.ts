@@ -4,7 +4,7 @@ export function openApiDocument() {
     info: {
       title: "Ticket-first POS Backend API",
       version: "0.1.0",
-      description: "Phase 1 foundation API. Ticket sales, billing, kitchen, and print contracts are documented as future Phase 3-4 design."
+      description: "Implemented foundation and Ticket-first sales, restaurant, inventory, wholesale and sync APIs. Supson pilot uses the online Ticket, checkout and kitchen flows."
     },
     servers: [{ url: "/api/v1" }],
     security: [{ cookieSession: [] }, { bearerSession: [] }],
@@ -25,8 +25,21 @@ export function openApiDocument() {
           name: "Idempotency-Key",
           in: "header",
           required: true,
-          schema: { type: "string", minLength: 8, maxLength: 200 },
-          description: "Required for financial, kitchen dispatch, and other durable writes. Reuse with the same payload to replay safely."
+          schema: { type: "string" },
+          description: "Required for financial and kitchen dispatch writes. Reuse with the same payload to replay safely."
+        },
+        OptionalIdempotencyKey: {
+          name: "Idempotency-Key",
+          in: "header",
+          required: false,
+          schema: { type: "string" },
+          description: "Recommended: one stable key per intended write. Reuse only for retrying the same payload."
+        },
+        LocationFilter: {
+          name: "locationId",
+          in: "query",
+          required: false,
+          schema: { type: "string", format: "uuid" }
         }
       },
       schemas: {
@@ -98,11 +111,11 @@ export function openApiDocument() {
       "/organizations": { get: { summary: "Current user's organizations", responses: { "200": { description: "Organizations" } } } },
       "/platform/organizations": { post: { summary: "Platform admin creates an organization and owner invitation", responses: { "201": { description: "Organization created" } } } },
       "/organization": {
-        get: { summary: "Read selected organization", responses: { "200": { description: "Organization" } } },
+        get: { summary: "Read selected organization and effective role grants", responses: { "200": { description: "Organization fields plus data.permissions (effective permission codes for the caller)" } } },
         patch: { summary: "Update selected organization with version check", responses: { "200": { description: "Organization updated" }, "409": { description: "Version conflict" } } }
       },
       "/locations": {
-        get: { summary: "List locations for selected organization", responses: { "200": { description: "Locations" } } },
+        get: { summary: "List accessible locations for selected organization", responses: { "200": { description: "All organization locations for owners, assigned locations only for staff" } } },
         post: { summary: "Create a location", responses: { "201": { description: "Location created" } } }
       },
       "/employees": {
@@ -151,20 +164,36 @@ export function openApiDocument() {
       },
       "/catalog/price-list-items/{id}": { patch: { summary: "Update price with version check", responses: { "200": { description: "Price updated" }, "409": { description: "Version conflict" } } } },
       "/tickets": {
-        get: { summary: "List tickets", responses: { "200": { description: "Tickets" } } },
-        post: { summary: "Create ticket and main order", responses: { "201": { description: "Ticket created" } } }
+        get: {
+          summary: "List tickets",
+          parameters: [
+            { $ref: "#/components/parameters/LocationFilter" },
+            { name: "status", in: "query", schema: { type: "string", enum: ["OPEN", "CLOSED", "CANCELLED", "MERGED"] } }
+          ],
+          responses: { "200": { description: "Tickets" } }
+        },
+        post: {
+          summary: "Create ticket and main order",
+          description: "DINE_IN requires a nonblank label of up to 120 characters. The label is not the durable Ticket identifier.",
+          parameters: [{ $ref: "#/components/parameters/OptionalIdempotencyKey" }],
+          responses: { "201": { description: "Ticket created or same intent replayed" }, "409": { description: "Idempotency conflict" } }
+        }
       },
       "/tickets/{id}": {
         get: { summary: "Get ticket detail", responses: { "200": { description: "Ticket detail" } } },
         patch: { summary: "Update open ticket with version check", responses: { "200": { description: "Ticket updated" }, "409": { description: "Version conflict" } } }
       },
-      "/tickets/{id}/close": { post: { summary: "Close fully paid ticket", responses: { "200": { description: "Ticket closed" }, "409": { description: "Ticket still has due" } } } },
+      "/tickets/{id}/close": { post: { summary: "Close fully paid ticket", responses: { "200": { description: "Ticket closed" }, "409": { description: "Draft bill, outstanding amount, unbilled items, active kitchen work or version conflict" } } } },
       "/tickets/{id}/cancel": { post: { summary: "Cancel unpaid open ticket", responses: { "200": { description: "Ticket cancelled" }, "409": { description: "Ticket cannot be cancelled" } } } },
-      "/orders/{id}/items": { post: { summary: "Add priced order item", responses: { "201": { description: "Order item created" } } } },
-      "/orders/{id}/bills": { post: { summary: "Create bill from order item quantities", responses: { "201": { description: "Bill created" }, "409": { description: "Quantity overallocated" } } } },
-      "/bills/{id}/issue": { post: { summary: "Issue draft bill", responses: { "200": { description: "Bill issued" } } } },
+      "/orders/{id}/items": { post: {
+        summary: "Add priced order item",
+        parameters: [{ $ref: "#/components/parameters/OptionalIdempotencyKey" }],
+        responses: { "201": { description: "Order item created or same intent replayed" }, "409": { description: "Idempotency conflict" } }
+      } },
+      "/orders/{id}/bills": { post: { summary: "Create bill from order item quantities", description: "Requires payments.create.", parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }], responses: { "201": { description: "Bill created" }, "409": { description: "Quantity overallocated" } } } },
+      "/bills/{id}/issue": { post: { summary: "Issue draft bill", description: "Requires payments.create.", responses: { "200": { description: "Bill issued" } } } },
       "/bills/{id}/void": { post: { summary: "Void unpaid bill", responses: { "200": { description: "Bill voided" }, "409": { description: "Bill has payments" } } } },
-      "/bills/{id}/payments": { post: { summary: "Record manually confirmed payment", responses: { "201": { description: "Payment created" }, "409": { description: "Payment exceeds due" } } } },
+      "/bills/{id}/payments": { post: { summary: "Record manually confirmed payment", description: "Requires payments.create. Records funds verified outside the application; does not process a card or transfer.", parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }], responses: { "201": { description: "Payment created" }, "409": { description: "Payment exceeds due" } } } },
       "/refunds": { post: { summary: "Create payment refund", responses: { "201": { description: "Refund created" }, "409": { description: "Refund exceeds payment" } } } }
       ,
       "/kitchen-stations": {
@@ -173,8 +202,31 @@ export function openApiDocument() {
       },
       "/kitchen-stations/{id}": { patch: { summary: "Update kitchen station", responses: { "200": { description: "Kitchen station updated" } } } },
       "/orders/{id}/kitchen-dispatches": { post: { summary: "Dispatch remaining order items to kitchen and queue print job", responses: { "201": { description: "Kitchen dispatch created" } } } },
-      "/kitchen-jobs": { get: { summary: "List kitchen jobs and items for KDS polling", responses: { "200": { description: "Kitchen jobs" } } } },
-      "/kitchen-job-items/{id}/transitions": { post: { summary: "Move kitchen item status", responses: { "200": { description: "Kitchen item updated" }, "409": { description: "Version conflict" } } } },
+      "/kitchen-jobs": { get: {
+        summary: "List active kitchen jobs and items for KDS polling",
+        parameters: [
+          { $ref: "#/components/parameters/LocationFilter" },
+          { name: "stationId", in: "query", schema: { type: "string", format: "uuid" } },
+          { name: "cursor", in: "query", schema: { type: "string", format: "uuid" }, description: "Previous response's data.nextCursor" }
+        ],
+        responses: { "200": { description: "data.jobs with current Ticket labels, data.items, and data.nextCursor (null at end)" } }
+      } },
+      "/kitchen-job-items/{id}/transitions": { post: {
+        summary: "Move a whole kitchen item or a portion to its next status",
+        requestBody: {
+          required: true,
+          content: { "application/json": { schema: {
+            type: "object",
+            required: ["status", "version"],
+            properties: {
+              status: { type: "string", enum: ["PREPARING", "READY", "SERVED", "CANCELLED"] },
+              version: { type: "integer", minimum: 1 },
+              quantity: { type: "string", description: "Optional positive decimal quantity; default moves the full source row." }
+            }
+          } } }
+        },
+        responses: { "200": { description: "Moved item as data and original remainder row (null for a full move)" }, "409": { description: "Version, status, or quantity conflict" } }
+      } },
       "/print-jobs": { get: { summary: "List print jobs", responses: { "200": { description: "Print jobs" } } } },
       "/print-jobs/{id}/claim": { post: { summary: "Claim queued print job", responses: { "200": { description: "Print job claimed" } } } },
       "/print-jobs/{id}/ack": { post: { summary: "Acknowledge print job success or failure", responses: { "200": { description: "Print job acknowledged" } } } },

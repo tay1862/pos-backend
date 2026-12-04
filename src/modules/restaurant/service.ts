@@ -1,4 +1,5 @@
-import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, asc, eq, exists, getTableColumns, inArray, ne, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import type { Context } from "hono";
 import { z } from "zod";
 import type { Database } from "../../db";
@@ -22,7 +23,7 @@ import { writeAudit } from "../audit/service";
 import { requireLocationAccess, requireOrganizationAccess, type OrganizationAccess } from "../platform/access";
 import { addDecimals, compareDecimals, subtractDecimal } from "../sales/decimal";
 import { isPositiveDecimalString } from "../sales/decimal-input";
-import { canTransitionKitchenJobItem } from "./kitchen-state";
+import { canTransitionKitchenJobItem, planKitchenQuantityTransition } from "./kitchen-state";
 
 const stationCreateSchema = z.object({
   locationId: z.string().uuid(),
@@ -40,7 +41,8 @@ const dispatchSchema = z.object({
 
 const transitionSchema = z.object({
   status: z.enum(["QUEUED", "PREPARING", "READY", "SERVED", "CANCELLED"]),
-  version: z.number().int().positive()
+  version: z.number().int().positive(),
+  quantity: z.string().refine(isPositiveDecimalString, "Quantity must be greater than zero").optional()
 });
 
 const claimSchema = z.object({ workerId: z.string().min(1) });
@@ -101,6 +103,13 @@ export async function dispatchKitchen(c: Context<AppBindings>, deps: AppDependen
   const body = await parseJsonBody(c, dispatchSchema);
   const idempotencyKey = c.req.header("Idempotency-Key");
   if (!idempotencyKey) throw new AppError("idempotency_key_required", "Idempotency-Key header is required", 400);
+  const [authorizedOrder] = await db
+    .select({ locationId: tickets.locationId })
+    .from(orders)
+    .innerJoin(tickets, and(eq(tickets.organizationId, orders.organizationId), eq(tickets.id, orders.ticketId)))
+    .where(and(eq(orders.organizationId, access.organizationId), eq(orders.id, orderId))).limit(1);
+  if (!authorizedOrder) throw new AppError("order_not_found", "Order was not found", 404);
+  await requireLocationAccess(db, access, authorizedOrder.locationId);
   const idempotencyScope = `kitchen.dispatch:${orderId}`;
   const requestHash = await sha256Hex(JSON.stringify(body));
   const [existingIdempotency] = await db.select().from(idempotencyKeys).where(and(eq(idempotencyKeys.organizationId, access.organizationId), eq(idempotencyKeys.userId, access.actor.userId), eq(idempotencyKeys.scope, idempotencyScope), eq(idempotencyKeys.key, idempotencyKey))).limit(1);
@@ -115,6 +124,7 @@ export async function dispatchKitchen(c: Context<AppBindings>, deps: AppDependen
     if (!reserved) throw new AppError("idempotency_key_in_progress", "Idempotent request is already in progress", 409);
     const [order] = await tx.select().from(orders).where(and(eq(orders.organizationId, access.organizationId), eq(orders.id, orderId), eq(orders.status, "OPEN"))).limit(1);
     if (!order) throw new AppError("order_not_found", "Open order was not found", 404);
+    await lockAggregate(tx, `ticket:${access.organizationId}:${order.ticketId}`);
     const [ticket] = await tx.select().from(tickets).where(and(eq(tickets.organizationId, access.organizationId), eq(tickets.id, order.ticketId), eq(tickets.status, "OPEN"))).limit(1);
     if (!ticket) throw new AppError("ticket_not_found", "Open ticket was not found", 404);
     await requireLocationAccess(tx as unknown as Database, access, ticket.locationId);
@@ -208,34 +218,122 @@ export async function dispatchKitchen(c: Context<AppBindings>, deps: AppDependen
   return c.json({ data: created }, 201);
 }
 
+const kitchenQuery = z.object({
+  locationId: z.string().uuid().optional(),
+  stationId: z.string().uuid().optional(),
+  cursor: z.string().uuid().optional()
+});
+const activeKitchenStatuses = ["QUEUED", "PREPARING", "READY"] as const;
+const kitchenJobPageSize = 100;
+
 export async function listKitchenJobs(c: Context<AppBindings>, deps: AppDependencies) {
   const db = requireDb(deps);
-  const access = await requireOrganizationAccess(c, db, "kitchen.update");
-  const jobs = await db.select().from(kitchenJobs).where(and(eq(kitchenJobs.organizationId, access.organizationId), access.isOwner ? undefined : inArray(kitchenJobs.locationId, access.locationIds))).orderBy(asc(kitchenJobs.createdAt)).limit(100);
-  const items = await db.select().from(kitchenJobItems).where(and(eq(kitchenJobItems.organizationId, access.organizationId), access.isOwner ? undefined : inArray(kitchenJobItems.kitchenJobId, jobs.map((job) => job.id)))).orderBy(asc(kitchenJobItems.createdAt)).limit(500);
-  return c.json({ data: { jobs, items } });
+  const access = await requireOrganizationAccess(c, db, ["kitchen.view", "kitchen.update"]);
+  const query = kitchenQuery.safeParse(c.req.query());
+  if (!query.success) throw new AppError("validation_failed", "Invalid kitchen queue filter", 400, query.error.issues);
+  const { locationId, stationId, cursor } = query.data;
+  if (locationId) await requireLocationAccess(db, access, locationId);
+
+  const cursorJob = alias(kitchenJobs, "cursor_job");
+  const cursorTuple = cursor ? db.select({ createdAt: cursorJob.createdAt, id: cursorJob.id }).from(cursorJob)
+    .where(and(
+      eq(cursorJob.organizationId, access.organizationId),
+      eq(cursorJob.id, cursor),
+      access.isOwner ? undefined : inArray(cursorJob.locationId, access.locationIds),
+      locationId ? eq(cursorJob.locationId, locationId) : undefined,
+      stationId ? eq(cursorJob.stationId, stationId) : undefined
+    )) : undefined;
+
+  const rows = await db.select({
+    ...getTableColumns(kitchenJobs),
+    ticketLabel: tickets.label,
+    ticketNumber: tickets.number,
+    stationName: kitchenStations.name
+  })
+    .from(kitchenJobs)
+    .innerJoin(tickets, and(eq(tickets.organizationId, kitchenJobs.organizationId), eq(tickets.id, kitchenJobs.ticketId)))
+    .innerJoin(kitchenStations, and(eq(kitchenStations.organizationId, kitchenJobs.organizationId), eq(kitchenStations.id, kitchenJobs.stationId)))
+    .where(and(
+      eq(kitchenJobs.organizationId, access.organizationId),
+      access.isOwner ? undefined : inArray(kitchenJobs.locationId, access.locationIds),
+      locationId ? eq(kitchenJobs.locationId, locationId) : undefined,
+      stationId ? eq(kitchenJobs.stationId, stationId) : undefined,
+      exists(db.select({ id: kitchenJobItems.id }).from(kitchenJobItems).where(and(
+        eq(kitchenJobItems.organizationId, kitchenJobs.organizationId),
+        eq(kitchenJobItems.kitchenJobId, kitchenJobs.id),
+        inArray(kitchenJobItems.status, activeKitchenStatuses)
+      ))),
+      cursorTuple ? sql`(${kitchenJobs.createdAt}, ${kitchenJobs.id}) > (${cursorTuple.getSQL()})` : undefined
+    ))
+    .orderBy(asc(kitchenJobs.createdAt), asc(kitchenJobs.id))
+    .limit(kitchenJobPageSize + 1);
+  const jobs = rows.slice(0, kitchenJobPageSize);
+  const items = jobs.length ? await db.select({
+    ...getTableColumns(kitchenJobItems),
+    name: orderItems.variantNameSnapshot,
+    productName: orderItems.productNameSnapshot
+  })
+    .from(kitchenJobItems)
+    .innerJoin(orderItems, and(eq(orderItems.organizationId, kitchenJobItems.organizationId), eq(orderItems.id, kitchenJobItems.orderItemId)))
+    .where(and(eq(kitchenJobItems.organizationId, access.organizationId), inArray(kitchenJobItems.kitchenJobId, jobs.map((job) => job.id))))
+    .orderBy(asc(kitchenJobItems.createdAt), asc(kitchenJobItems.id)) : [];
+  const nextCursor = rows.length > kitchenJobPageSize ? jobs.at(-1)?.id ?? null : null;
+  return c.json({ data: { jobs, items, nextCursor } });
 }
 
 export async function transitionKitchenJobItem(c: Context<AppBindings>, deps: AppDependencies) {
   const db = requireDb(deps);
-  const access = await requireOrganizationAccess(c, db, "kitchen.update");
   const id = readId(c);
   const body = await parseJsonBody(c, transitionSchema);
-  const [current] = await db.select({ item: kitchenJobItems, locationId: kitchenJobs.locationId }).from(kitchenJobItems).innerJoin(kitchenJobs, eq(kitchenJobs.id, kitchenJobItems.kitchenJobId)).where(and(eq(kitchenJobItems.organizationId, access.organizationId), eq(kitchenJobItems.id, id))).limit(1);
-  if (!current) throw new AppError("kitchen_item_not_found", "Kitchen job item was not found", 404);
-  await requireLocationAccess(db, access, current.locationId);
-  if (!canTransitionKitchenJobItem(current.item.status, body.status)) {
-    throw new AppError("invalid_kitchen_transition", `Cannot move kitchen item from ${current.item.status} to ${body.status}`, 409);
-  }
-  const [updated] = await db
-    .update(kitchenJobItems)
-    .set({ status: body.status, version: sql`${kitchenJobItems.version} + 1` })
-    .where(and(eq(kitchenJobItems.organizationId, access.organizationId), eq(kitchenJobItems.id, id), eq(kitchenJobItems.version, body.version)))
-    .returning();
+  const access = await requireOrganizationAccess(c, db, body.status === "SERVED" ? ["kitchen.serve", "kitchen.update"] : "kitchen.update");
 
-  if (!updated) throw new AppError("version_conflict", "Kitchen job item was changed by another request", 409);
-  await writeAudit(db, auditInput(c, access, "UPDATE", "kitchen_job_item", id));
-  return c.json({ data: updated });
+  const changed = await db.transaction(async (tx) => {
+    const [current] = await tx
+      .select({ item: kitchenJobItems, locationId: kitchenJobs.locationId, orderId: kitchenJobs.orderId })
+      .from(kitchenJobItems)
+      .innerJoin(kitchenJobs, and(eq(kitchenJobs.organizationId, kitchenJobItems.organizationId), eq(kitchenJobs.id, kitchenJobItems.kitchenJobId)))
+      .where(and(eq(kitchenJobItems.organizationId, access.organizationId), eq(kitchenJobItems.id, id))).limit(1);
+    if (!current) throw new AppError("kitchen_item_not_found", "Kitchen job item was not found", 404);
+    await requireLocationAccess(tx as unknown as Database, access, current.locationId);
+    if (current.item.version !== body.version) {
+      throw new AppError("version_conflict", "Kitchen job item was changed by another request", 409);
+    }
+    if (!canTransitionKitchenJobItem(current.item.status, body.status)) {
+      throw new AppError("invalid_kitchen_transition", `Cannot move kitchen item from ${current.item.status} to ${body.status}`, 409);
+    }
+
+    await lockAggregate(tx, `order:${access.organizationId}:${current.orderId}`);
+    const move = planKitchenQuantityTransition(current.item.quantity, body.quantity);
+    if (!move) throw new AppError("kitchen_quantity_exceeds_item", "Quantity exceeds the remaining quantity in this kitchen status", 409);
+    const { quantity, remainderQuantity, partial } = move;
+    const [updated] = await tx
+      .update(kitchenJobItems)
+      .set({
+        ...(partial ? { quantity: remainderQuantity } : { status: body.status }),
+        updatedAt: new Date(),
+        version: sql`${kitchenJobItems.version} + 1`
+      })
+      .where(and(eq(kitchenJobItems.organizationId, access.organizationId), eq(kitchenJobItems.id, id), eq(kitchenJobItems.version, body.version)))
+      .returning();
+    if (!updated) throw new AppError("version_conflict", "Kitchen job item was changed by another request", 409);
+
+    const [moved] = partial ? await tx.insert(kitchenJobItems).values({
+      organizationId: access.organizationId,
+      kitchenJobId: current.item.kitchenJobId,
+      orderItemId: current.item.orderItemId,
+      quantity,
+      status: body.status
+    }).returning() : [updated];
+    if (!moved) throw new AppError("kitchen_transition_failed", "Unable to record kitchen item status", 500);
+
+    await writeAudit(tx, {
+      ...auditInput(c, access, "UPDATE", "kitchen_job_item", id),
+      metadata: { locationId: current.locationId, fromStatus: current.item.status, toStatus: body.status, quantity: moved.quantity, movedItemId: moved.id, remainderQuantity }
+    });
+    return { moved, remainder: partial ? updated : null };
+  });
+
+  return c.json({ data: changed.moved, remainder: changed.remainder });
 }
 
 export async function listPrintJobs(c: Context<AppBindings>, deps: AppDependencies) {

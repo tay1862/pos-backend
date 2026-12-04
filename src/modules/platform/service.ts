@@ -22,7 +22,7 @@ import { ownerRolePermissions, platformPermissions } from "../../domain/permissi
 import { createUser, publicUser } from "../auth/service";
 import { parseCursor, parseJsonBody } from "../../http/validation";
 import { writeAudit } from "../audit/service";
-import { requireOrganizationAccess } from "./access";
+import { listEffectiveOrganizationPermissions, requireOrganizationAccess } from "./access";
 import { setRlsContext } from "../../db/rls";
 
 const bootstrapAdminSchema = z.object({
@@ -242,12 +242,15 @@ export async function handleMyOrganizations(c: Context<AppBindings>, deps: AppDe
   return c.json({ data: rows });
 }
 
+const posContextReadPermissions = ["organization.view", "locations.manage", "tickets.view", "tickets.create", "payments.create", "kitchen.view", "kitchen.update"] as const;
+
 export async function handleGetOrganization(c: Context<AppBindings>, deps: AppDependencies) {
   const db = requireDb(deps);
-  const access = await requireOrganizationAccess(c, db, "organization.view");
+  const access = await requireOrganizationAccess(c, db, posContextReadPermissions);
   const [organization] = await db.select().from(organizations).where(eq(organizations.id, access.organizationId)).limit(1);
-
-  return c.json({ data: organization });
+  if (!organization) throw new AppError("organization_not_found", "Organization was not found", 404);
+  const effectivePermissions = await listEffectiveOrganizationPermissions(db, access);
+  return c.json({ data: { ...organization, permissions: effectivePermissions } });
 }
 
 export async function handlePatchOrganization(c: Context<AppBindings>, deps: AppDependencies) {
@@ -285,7 +288,7 @@ export async function handlePatchOrganization(c: Context<AppBindings>, deps: App
 
 export async function handleListLocations(c: Context<AppBindings>, deps: AppDependencies) {
   const db = requireDb(deps);
-  const access = await requireOrganizationAccess(c, db, "locations.manage");
+  const access = await requireOrganizationAccess(c, db, posContextReadPermissions);
   const rows = await db.select().from(locations).where(and(eq(locations.organizationId, access.organizationId), access.isOwner ? undefined : inArray(locations.id, access.locationIds))).orderBy(asc(locations.name));
   return c.json({ data: rows });
 }
@@ -390,8 +393,9 @@ export async function handleCreateEmployee(c: Context<AppBindings>, deps: AppDep
 export async function handleListPermissions(c: Context<AppBindings>, deps: AppDependencies) {
   const db = requireDb(deps);
   await requireOrganizationAccess(c, db, "roles.manage");
-  const rows = await db.select().from(permissions).orderBy(asc(permissions.code));
-  return c.json({ data: rows });
+  const stored = await db.select().from(permissions);
+  const descriptions = new Map(stored.map(({ code, description }) => [code, description]));
+  return c.json({ data: [...platformPermissions].sort().map((code) => ({ code, description: descriptions.get(code) ?? code })) });
 }
 
 export async function handleListRoles(c: Context<AppBindings>, deps: AppDependencies) {

@@ -1,5 +1,17 @@
 # POS Backend
 
+## Supson POS pilot
+
+On the pilot branch, the responsive Supson POS web app is served at `/pos/`.
+It uses free-text Open Tickets, not a floor map. Waiter, kitchen and cashier
+views share the same backend. iPhone runs the web app; a separately built native
+Android companion is for the designated cashier's Bluetooth printer.
+
+Start with the [pilot runbook](docs/SUPSON_PILOT_RUNBOOK.md), the
+[backend control changes](docs/SUPSON_PILOT_BACKEND.md), and the
+[Android setup and compatibility notes](android-print/README.md).
+This branch is not approved for live money or production deployment.
+
 Ticket-first modular POS backend for multi-organization SaaS.
 
 This repository currently includes Phase 0-7 foundation: Bun, TypeScript, Hono, PostgreSQL, Drizzle migrations, auth/session foundation, organizations, locations, employees, RBAC, audit logs, catalog categories, units, products, variants, tax rates, price lists, Ticket sales, Orders, Bills, Payments, Refunds, Kitchen/KDS jobs, print job queue, warehouses, stock ledger movements, stock counts, transfers, purchasing/receiving, recipes/BOM, wholesale customers, quotations, invoices, receivables, device identities, PostgreSQL-backed sync events, sync snapshots, sync cursor checkpoints, offline command queue intake, sync command processing for Ticket create/update/cancel and Order item add, OpenAPI, and deployment scaffolding.

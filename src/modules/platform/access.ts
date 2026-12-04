@@ -1,9 +1,10 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { employeeLocations, employeeRoles, employees, organizationMemberships, rolePermissions } from "../../db/schema";
 import type { Database } from "../../db";
 import type { Context } from "hono";
 import { AppError } from "../../infra/errors";
 import { setRlsContext } from "../../db/rls";
+import { platformPermissions } from "../../domain/permissions";
 import type { AppBindings, AuthActor } from "../../http/context";
 
 export interface OrganizationAccess {
@@ -11,6 +12,17 @@ export interface OrganizationAccess {
   actor: AuthActor;
   isOwner: boolean;
   locationIds: string[];
+}
+
+export async function listEffectiveOrganizationPermissions(db: Database, access: OrganizationAccess): Promise<string[]> {
+  if (access.isOwner) return [...platformPermissions];
+
+  const granted = await db.selectDistinct({ permissionCode: rolePermissions.permissionCode })
+    .from(employees)
+    .innerJoin(employeeRoles, and(eq(employeeRoles.organizationId, employees.organizationId), eq(employeeRoles.employeeId, employees.id)))
+    .innerJoin(rolePermissions, and(eq(rolePermissions.organizationId, employeeRoles.organizationId), eq(rolePermissions.roleId, employeeRoles.roleId)))
+    .where(and(eq(employees.organizationId, access.organizationId), eq(employees.userId, access.actor.userId), eq(employees.active, true)));
+  return granted.map(({ permissionCode }) => permissionCode);
 }
 
 export async function requireLocationAccess(
@@ -43,7 +55,7 @@ export async function requireLocationAccess(
 export async function requireOrganizationAccess(
   c: Context<AppBindings>,
   db: Database,
-  permission?: string
+  permission?: string | readonly string[]
 ): Promise<OrganizationAccess> {
   const actor = c.get("actor");
   if (!actor) throw new AppError("unauthenticated", "Authentication is required", 401);
@@ -89,13 +101,13 @@ export async function requireOrganizationAccess(
           eq(employees.active, true),
           eq(employeeRoles.organizationId, organizationId),
           eq(rolePermissions.organizationId, organizationId),
-          eq(rolePermissions.permissionCode, permission)
+          inArray(rolePermissions.permissionCode, typeof permission === "string" ? [permission] : [...permission])
         )
       )
       .limit(1);
 
     if (!matchedPermission) {
-      throw new AppError("forbidden", `Missing permission: ${permission}`, 403);
+      throw new AppError("forbidden", `Missing permission: ${typeof permission === "string" ? permission : permission.join(" or ")}`, 403);
     }
   }
 

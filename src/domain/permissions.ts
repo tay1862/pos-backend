@@ -30,10 +30,13 @@ export const platformPermissions = [
   "tickets.close",
   "tickets.cancel",
   "discounts.apply",
+  "payments.create",
   "refunds.create",
   "bills.void",
   "kitchen.dispatch",
+  "kitchen.view",
   "kitchen.update",
+  "kitchen.serve",
   "print.reprint"
 ] as const;
 
