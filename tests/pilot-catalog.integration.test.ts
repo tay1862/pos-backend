@@ -65,16 +65,22 @@ else {
     expect(effective.current.ratePercent).toBe("10.000000");
 
     expect((await request<{ enabled: boolean }>("/catalog/stock-settings", { auth: manager })).data.enabled).toBe(false);
-    const csv = "Handle,SKU,Name,Category,Default price,Available for sale [Shop]\nfixture,QA-001,ກາເຟທົດສອບ,ຄາເຟ່,20000,N";
-    const preview = (await request<{ rows: unknown[]; errors: unknown[]; previewToken: string }>("/catalog/loyverse/preview", { auth: manager, body: { csv } })).data;
-    expect(preview.rows).toHaveLength(1);
+    const csv = [
+      "Handle,SKU,Name,Category,Option 1 name,Option 1 value,Default price,Available for sale [Shop]",
+      "fixture,QA-001,ກາເຟທົດສອບ,ຄາເຟ່,Temp,Hot,20000,N",
+      "fixture,QA-002,,,Temp,Iced,25000,"
+    ].join("\n");
+    const preview = (await request<{ rows: Array<{ price: string; available: boolean }>; errors: unknown[]; previewToken: string }>(
+      "/catalog/loyverse/preview", { auth: manager, body: { csv } }
+    )).data;
+    expect(preview.rows.map(({ price, available }) => [price, available])).toEqual([["20000", false], ["25000", false]]);
     expect(preview.errors).toEqual([]);
     const invalidChange = await request("/catalog/loyverse/import", { auth: manager, status: 409, body: { csv: csv.replace("20000", "120"), previewToken: preview.previewToken } });
     expect(invalidChange.code).toBe("import_preview_required");
     const result = (await request<{ productsCreated: number; variantsCreated: number; categoriesCreated: number }>("/catalog/loyverse/import", {
       auth: manager, status: 201, body: { csv, previewToken: preview.previewToken }
     })).data;
-    expect(result).toEqual({ productsCreated: 1, variantsCreated: 1, categoriesCreated: 1 });
+    expect(result).toEqual({ productsCreated: 1, variantsCreated: 2, categoriesCreated: 1 });
     await request("/catalog/loyverse/import", { auth: manager, status: 409, body: { csv, previewToken: preview.previewToken } });
     const blocksDuplicate = (await request<typeof preview>("/catalog/loyverse/preview", { auth: manager, body: { csv } })).data;
     expect(blocksDuplicate.errors.length).toBeGreaterThan(0);
@@ -87,7 +93,12 @@ else {
     })).data;
     expect(edited.modifiers).toEqual(modifiers);
     expect(edited.soldOut).toBe(false);
-    const variants = (await request<Versioned[]>("/catalog/variants", { auth: owner })).data;
+    const variants = (await request<Array<Versioned & { productId: string; sku: string; name: string }>>("/catalog/variants", { auth: owner })).data;
+    expect(variants.map(({ productId, sku, name }) => [productId, sku, name])).toEqual([
+      [menu[0]!.id, "QA-001", "Temp: Hot"], [menu[0]!.id, "QA-002", "Temp: Iced"]
+    ]);
+    const prices = (await request<Array<{ variantId: string; price: string }>>("/catalog/price-list-items", { auth: owner })).data;
+    expect(variants.map(({ id }) => Number(prices.find(({ variantId }) => variantId === id)?.price))).toEqual([20000, 25000]);
     const warehouse = (await request<Versioned>("/warehouses", { auth: owner, status: 201, body: { locationId: branch.id, code: "MAIN", name: "QA Warehouse" } })).data;
     const countBody = { warehouseId: warehouse.id, items: [{ variantId: variants[0]!.id, countedQuantity: "3" }] };
     expect((await request("/inventory/counts", { auth: manager, status: 409, body: countBody })).code).toBe("stock_counting_disabled");

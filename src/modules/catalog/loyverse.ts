@@ -93,7 +93,14 @@ export function parseLoyverseCsv(input: string): { rows: ImportRow[]; errors: Cs
     const err = (message: string) => issues.push({ row, message });
     if (fields.length !== columns.length) { err("Field count differs from the CSV header."); continue; }
     const get = (name: string) => (fields[columns.indexOf(name)] ?? "").trim();
-    const sku = get("sku"), name = get("name"), category = get("category"), handle = get("handle"), barcode = get("barcode"), description = get("description");
+    const sku = get("sku"), handle = get("handle"), barcode = get("barcode");
+    const groupKey = handle ? `handle:${catalogIdentity(handle)}` : `row:${row}`;
+    const group = products.get(groupKey);
+    // A Loyverse export writes shared item fields on the first row for a handle.
+    // Resolve only known shared fields; never carry over variant SKU, options or prices.
+    const name = get("name") || group?.name || "";
+    const category = get("category") || group?.category || "";
+    const description = get("description") || group?.description || "";
     const price = priceColumns.map(get).find(Boolean) ?? "";
     const availability = availabilityColumns.map(get).find(Boolean)?.toUpperCase() ?? "";
     if (!sku || sku.length > 80) err("SKU is required and limited to 80 characters.");
@@ -118,11 +125,9 @@ export function parseLoyverseCsv(input: string): { rows: ImportRow[]; errors: Cs
     if (barcodeKey && barcodes.has(barcodeKey)) err("Duplicate barcode.");
     skus.add(skuKey);
     if (barcodeKey) barcodes.add(barcodeKey);
-    const groupKey = handle ? `handle:${catalogIdentity(handle)}` : `row:${row}`;
     if (names.has(nameKey) && names.get(nameKey) !== groupKey) err("Repeated item name with another SKU/handle; verify this is not a duplicate menu entry.");
     names.set(nameKey, groupKey);
-    const available = availability !== "N";
-    const group = products.get(groupKey);
+    const available = availability ? availability !== "N" : (group?.available ?? true);
     if (group) {
       if (group.name !== name || group.category !== category || group.description !== description) err("Rows sharing an item handle must agree on name, category and description.");
       if (group.available !== available) err("Mixed availability for variants must be reviewed before import.");

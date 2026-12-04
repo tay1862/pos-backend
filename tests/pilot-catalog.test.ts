@@ -16,6 +16,37 @@ describe("Loyverse catalog import validation", () => {
     expect(data.rows[0]?.description).toBe("Line one, more\nline two");
   });
 
+  test("inherits shared fields on sparse Loyverse variant rows, keeping variant data distinct", () => {
+    const { rows, errors } = parseLoyverseCsv([
+      "Handle,SKU,Name,Category,Description,Barcode,Option 1 name,Option 1 value,Default price,Available for sale [Kanghan]",
+      "milk,A1,ນົມສົດ,ຄາເຟ່,Fresh milk,101,Temp,Iced,45000,N",
+      "milk,A2,,,,102,Temp,Blended,55000,"
+    ].join("\n"));
+    expect(errors).toEqual([]);
+    expect(rows.map(({ name, category, description, sku, barcode, price, optionLabel, available }) =>
+      [name, category, description, sku, barcode, price, optionLabel, available])).toEqual([
+      ["ນົມສົດ", "ຄາເຟ່", "Fresh milk", "A1", "101", "45000", "Temp: Iced", false],
+      ["ນົມສົດ", "ຄາເຟ່", "Fresh milk", "A2", "102", "55000", "Temp: Blended", false]
+    ]);
+  });
+
+  test("does not infer variant-specific data or permit conflicting shared values", () => {
+    const { errors } = parseLoyverseCsv([
+      "Handle,SKU,Name,Category,Option 1 name,Option 1 value,Price,Available for sale",
+      "milk,A1,Milk,Cafe,Temp,Iced,45000,N",
+      "milk,A1,,Kitchen,,Blended,,Y",
+      "tea,A3,,,Temp,Iced,45000,Y"
+    ].join("\n"));
+    expect(errors.map(({ row, message }) => [row, message])).toEqual(expect.arrayContaining([
+      [3, expect.stringContaining("fixed positive price")],
+      [3, expect.stringContaining("Option 1 must have a name and a value")],
+      [3, expect.stringContaining("Duplicate SKU")],
+      [3, expect.stringContaining("must agree on name, category and description")],
+      [3, expect.stringContaining("Mixed availability")],
+      [4, expect.stringContaining("Item name is required")]
+    ]));
+  });
+
   test("blocks repeated menu entries, duplicate SKUs and invalid prices without changing them", () => {
     const { errors } = parseLoyverseCsv("SKU,Name,Category,Price\na,ປີ້ງໄກ່,Recommended,115000\nA,ປີ້ງໄກ່,Kitchen,0");
     expect(errors.map((error) => error.message)).toEqual(expect.arrayContaining([
