@@ -1,14 +1,16 @@
 import { expect, test } from "bun:test";
 import { Hono } from "hono";
+import { sql } from "drizzle-orm";
 import { createApp } from "../src/app";
 import { loadConfig } from "../src/config";
 import { createDatabase } from "../src/db";
+import { setRlsContext } from "../src/db/rls";
 import type { Logger } from "../src/infra/logger";
 import { pilotWebAssets } from "../src/web";
 
 const url = process.env.SUPSON_PILOT_DATABASE_URL;
 
-const logger: Logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
+const logger: Logger = { debug: () => {}, info: () => {}, warn: () => {}, error: (message, details) => { if (process.env.SUPSON_PILOT_BROWSER === "1") console.error(message, details); } };
 const password = "Supson-pilot-test-orders-only";
 const adminEmail = "platform@supson-pilot.example";
 const ownerEmail = "owner@supson-pilot.example";
@@ -25,7 +27,7 @@ if (!url) {
   if (parsed.hostname !== "127.0.0.1" || !/^\/supson_pilot_[a-z0-9]+$/.test(parsed.pathname)) {
     throw Error("Pilot test must use a disposable loopback database named supson_pilot_*");
   }
-  test("pilot runtime: Lao ticket, waiter/kitchen/cashier roles, portions, rename, cash retry and close", async () => {
+  test("pilot runtime: Lao ticket, waiter/kitchen/manager roles, portions, rename, cash retry and close", async () => {
     const web = new Hono();
     const http = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: web.fetch });
     const origin = http.url.origin;
@@ -86,13 +88,19 @@ if (!url) {
 
       const waiter = await staff("Waiter", ["catalog.view", "tickets.create", "tickets.view", "tickets.update", "kitchen.dispatch", "kitchen.view", "kitchen.serve"]);
       const kitchen = await staff("Kitchen", ["kitchen.view", "kitchen.update"]);
-      const cashier = await staff("Cashier", ["tickets.view", "tickets.close", "payments.create"]);
+      const manager = await staff("Manager", ["tickets.view", "tickets.close", "payments.create"]);
       const unit = await create<Versioned>("/catalog/units", { code: "dish", name: "ຈານ", symbol: "ຈານ" });
-      const product = await create<Versioned>("/catalog/products", { name: "ເຂົ້າຜັດ", type: "PREPARED" });
+      const category = await create<Versioned>("/catalog/categories", { name: "ອາຫານ", code: "meal" });
+      const product = await create<Versioned>("/catalog/products", { name: "ເຂົ້າຜັດ", type: "PREPARED", categoryId: category.id });
       const variant = await create<Versioned>("/catalog/variants", { productId: product.id, unitId: unit.id, name: "ເຂົ້າຜັດ" });
       const prices = await create<Versioned>("/catalog/price-lists", { name: "ລາຄາຮ້ານ", currency: "LAK", default: true });
       await create("/catalog/price-list-items", { priceListId: prices.id, variantId: variant.id, price: "35000" });
       const station = await create<Versioned>("/kitchen-stations", { locationId: location.id, name: "ຄົວ", code: "hot" });
+      await request("/kitchen-routing", { auth: owner, method: "PUT", body: { locationId: location.id, categoryId: category.id, stationId: station.id } });
+      const employees = (await request<Array<{ id: string; displayName: string }>>("/employees", { auth: owner })).data;
+      const kitchenStaff = employees.find((employee) => employee.displayName === "Kitchen");
+      if (!kitchenStaff) throw new Error("No kitchen staff account");
+      await request(`/employees/${kitchenStaff.id}/kitchen-stations`, { auth: owner, method: "PUT", body: { stationIds: [station.id] } });
 
       const { ticket, order } = (await request<{ ticket: Ticket; order: Versioned }>("/tickets", { auth: waiter,
         body: { locationId: location.id, context: "DINE_IN", label: "ໂຕະສວນ 07" }, status: 201
@@ -150,36 +158,36 @@ if (!url) {
 
       const billPath = `/orders/${order.id}/bills`;
       const billBody = { items: [{ orderItemId: line.id, quantity: "2" }, { orderItemId: laterLine.id, quantity: "1" }] };
-      const denied = await request(billPath, { auth: waiter, body: billBody, key: "waiter-not-cashier", status: 403 });
+      const denied = await request(billPath, { auth: waiter, body: billBody, key: "waiter-not-manager", status: 403 });
       expect(denied.error?.code).toBe("forbidden");
       const bill = (await request<Versioned & { total: string; currency: string }>(billPath, {
-        auth: cashier, body: billBody, key: "same-cashier-key", status: 201
+        auth: manager, body: billBody, key: "same-manager-key", status: 201
       })).data;
       expect(Number(bill.total)).toBe(105000);
       expect(bill.currency).toBe("LAK");
       const draftClose = await request(`/tickets/${ticket.id}/close`, {
-        auth: cashier, body: { version: renamed.version }, status: 409
+        auth: manager, body: { version: renamed.version }, status: 409
       });
       expect(draftClose.error?.code).toBe("ticket_has_draft_bills");
-      await request(`/bills/${bill.id}/issue`, { auth: cashier, method: "POST" });
+      await request(`/bills/${bill.id}/issue`, { auth: manager, method: "POST" });
       const payPath = `/bills/${bill.id}/payments`;
       const payBody = { method: "CASH", amount: bill.total };
       const deniedPayment = await request(payPath, { auth: waiter, body: payBody, key: "waiter-payment-denied", status: 403 });
       expect(deniedPayment.error?.code).toBe("forbidden");
-      // The same cashier-generated key may appear in a different operation scope;
+      // The same manager-generated key may appear in a different operation scope;
       // rereading the bill creation result must never return the payment result.
-      const options = { auth: cashier, body: payBody, key: "same-cashier-key", status: 201 };
+      const options = { auth: manager, body: payBody, key: "same-manager-key", status: 201 };
       const first = (await request<Versioned & { amount: string }>(payPath, options)).data;
       const retry = (await request<Versioned & { amount: string }>(payPath, options)).data;
       expect(retry.id).toBe(first.id);
       expect(Number(retry.amount)).toBe(105000);
       const billRetry = await request<Versioned & { total: string }>(billPath, {
-        auth: cashier, body: billBody, key: "same-cashier-key", status: 201
+        auth: manager, body: billBody, key: "same-manager-key", status: 201
       });
       expect(billRetry.data.id).toBe(bill.id);
       expect(billRetry.data.total).toBe(bill.total);
       const closed = await request<Ticket>(`/tickets/${ticket.id}/close`, {
-        auth: cashier, body: { version: renamed.version }
+        auth: manager, body: { version: renamed.version }
       });
       expect(closed.data.status).toBe("CLOSED");
       type Audit = { entityId: string; entityType: string; actorUserId: string; metadata: Record<string, unknown> };
@@ -188,6 +196,15 @@ if (!url) {
       const rename = audit.find((event) => event.entityType === "ticket" && event.entityId === ticket.id && event.metadata.previousLabel);
       expect(rename?.actorUserId).toBeTruthy();
       expect(rename?.metadata).toMatchObject({ previousLabel: "ໂຕະສວນ 07", label: "ລະບຽງ 03" });
+      await db.transaction(async (tx) => {
+        await setRlsContext(tx, { organizationId, local: true });
+        const [auditRow] = await tx.execute<{ id: string }>(sql`select id from audit_logs where entity_type='ticket' and entity_id=${ticket.id} limit 1`);
+        expect(auditRow?.id).toBeTruthy();
+        const altered = await tx.execute(sql`update audit_logs set metadata=metadata where id=${auditRow!.id} returning id`);
+        const removed = await tx.execute(sql`delete from audit_logs where id=${auditRow!.id} returning id`);
+        expect(altered).toHaveLength(0);
+        expect(removed).toHaveLength(0);
+      });
       if (process.env.SUPSON_PILOT_BROWSER === "1") {
         const browser = Bun.spawn(["node", "scripts/pilot-browser.mjs"], {
           env: { ...process.env, POS_BROWSER_ORIGIN: origin, POS_BROWSER_PASSWORD: password },

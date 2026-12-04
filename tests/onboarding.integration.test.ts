@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { pilotRolePermissions } from "../src/domain/permissions";
 import { and, eq } from "drizzle-orm";
 import { createApp } from "../src/app";
 import { loadConfig } from "../src/config";
@@ -126,7 +127,7 @@ if (!databaseUrl) {
       const staffLocations = await request<Array<{ id: string }>>("/locations", { org, cookie: staff });
       expect(staffLocations.data.map(({ id }) => id)).toEqual([main]);
       const effective = await request<{ permissions: string[] }>("/organization", { org, cookie: staff });
-      expect(effective.data.permissions.sort()).toEqual(["tickets.create", "tickets.view"]);
+      expect(effective.data.permissions.sort()).toEqual([...pilotRolePermissions.Waiter].sort());
       expect((await request("/tickets?locationId=" + extra, { org, cookie: staff })).status).toBe(403);
       expect((await request("/staff-invitations", { org, cookie: staff })).status).toBe(403);
 

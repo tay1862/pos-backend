@@ -39,12 +39,17 @@ import {
 import {
   addOrderItem,
   cancelTicket,
+  cancelOrderItem,
   closeTicket,
   createBill,
   createPayment,
   createRefund,
   createTicket,
   getTicket,
+  getReceipt,
+  listReceipts,
+  refundBill,
+  splitBills,
   issueBill,
   listTickets,
   updateTicket,
@@ -57,6 +62,9 @@ import {
   dispatchKitchen,
   listKitchenJobs,
   listKitchenStations,
+  listKitchenRouting,
+  setKitchenRouting,
+  setEmployeeKitchenStations,
   listPrintJobs,
   reprintJob,
   transitionKitchenJobItem,
@@ -93,6 +101,10 @@ import {
   updateCustomer,
   voidInvoice
 } from "./modules/wholesale/service";
+import { applyLoyverseImport, getStockSettings, getVatSettings, previewLoyverseImport, saveStockSettings, saveVatSettings } from "./modules/catalog/pilot";
+import { createCashMovement, createDayClose, correctDayClose, getDayClose, getReports } from "./modules/closing/service";
+import { getReceiptPrinter, setReceiptPrinter } from "./modules/restaurant/receipt-printer";
+import { operationsReport } from "./modules/reporting/service";
 import { buildSyncSnapshot, getLatestSyncSnapshot, listSyncCommands, listSyncEvents, processSyncCommands, streamSyncEvents, submitSyncCommands } from "./modules/sync/service";
 import { createDevice, listDevicePresence, listDevices, revokeDevice, updateDevice, updateDeviceSyncCursor } from "./modules/sync/device-service";
 import {
@@ -112,6 +124,7 @@ import {
   handleCreateRole,
   handleCreateStaffInvitation,
   handleDeactivateEmployee,
+  handleUpdateEmployeeAssignments,
   handleGetOrganization,
   handleListEmployees,
   handleListLocations,
@@ -198,6 +211,8 @@ export function createApp(deps: AppDependencies) {
   api.post("/locations", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleCreateLocation(c, scopedDeps)));
   api.get("/employees", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleListEmployees(c, scopedDeps)));
   api.post("/employees", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleCreateEmployee(c, scopedDeps)));
+  api.patch("/employees/:id/assignments", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleUpdateEmployeeAssignments(c, scopedDeps)));
+  api.put("/employees/:id/kitchen-stations", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => setEmployeeKitchenStations(c, scopedDeps)));
   api.post("/employees/:id/deactivate", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleDeactivateEmployee(c, scopedDeps)));
   api.post("/staff-invitations", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleCreateStaffInvitation(c, scopedDeps)));
   api.get("/staff-invitations", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleListStaffInvitations(c, scopedDeps)));
@@ -206,6 +221,12 @@ export function createApp(deps: AppDependencies) {
   api.get("/roles", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleListRoles(c, scopedDeps)));
   api.post("/roles", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleCreateRole(c, scopedDeps)));
   api.get("/audit-logs", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => handleAuditLogs(c, scopedDeps)));
+  api.get("/catalog/vat-settings", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => getVatSettings(c, scopedDeps)));
+  api.post("/catalog/vat-settings", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => saveVatSettings(c, scopedDeps)));
+  api.get("/catalog/stock-settings", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => getStockSettings(c, scopedDeps)));
+  api.patch("/catalog/stock-settings", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => saveStockSettings(c, scopedDeps)));
+  api.post("/catalog/loyverse/preview", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => previewLoyverseImport(c, scopedDeps)));
+  api.post("/catalog/loyverse/import", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => applyLoyverseImport(c, scopedDeps)));
   api.get("/catalog/categories", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => listCategories(c, scopedDeps)));
   api.post("/catalog/categories", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => createCategory(c, scopedDeps)));
   api.patch("/catalog/categories/:id", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => updateCategory(c, scopedDeps)));
@@ -239,6 +260,21 @@ export function createApp(deps: AppDependencies) {
   api.post("/bills/:id/void", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => voidBill(c, scopedDeps)));
   api.post("/bills/:id/payments", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => createPayment(c, scopedDeps)));
   api.post("/refunds", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => createRefund(c, scopedDeps)));
+  api.post("/orders/:id/items/:itemId/cancel", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => cancelOrderItem(c, scopedDeps)));
+  api.post("/orders/:id/bills/split", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => splitBills(c, scopedDeps)));
+  api.get("/bills/:id/receipt", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => getReceipt(c, scopedDeps)));
+  api.post("/bills/:id/refund", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => refundBill(c, scopedDeps)));
+  api.get("/locations/:id/receipt-printer", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => getReceiptPrinter(c, scopedDeps)));
+  api.put("/locations/:id/receipt-printer", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => setReceiptPrinter(c, scopedDeps)));
+  api.get("/locations/:id/receipts", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => listReceipts(c, scopedDeps)));
+  api.get("/locations/:id/day-close", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => getDayClose(c, scopedDeps)));
+  api.post("/locations/:id/cash-movements", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => createCashMovement(c, scopedDeps)));
+  api.post("/locations/:id/day-close", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => createDayClose(c, scopedDeps)));
+  api.post("/locations/:id/day-close/corrections", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => correctDayClose(c, scopedDeps)));
+  api.get("/reports/operations", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => operationsReport(c, scopedDeps)));
+  api.get("/locations/:id/reports", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => getReports(c, scopedDeps)));
+  api.get("/kitchen-routing", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => listKitchenRouting(c, scopedDeps)));
+  api.put("/kitchen-routing", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => setKitchenRouting(c, scopedDeps)));
   api.get("/kitchen-stations", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => listKitchenStations(c, scopedDeps)));
   api.post("/kitchen-stations", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => createKitchenStation(c, scopedDeps)));
   api.patch("/kitchen-stations/:id", requireAuth, (c) => withTenantRequest(c, deps, (scopedDeps) => updateKitchenStation(c, scopedDeps)));

@@ -14,10 +14,14 @@ const messages={
  version_conflict:'ຂໍ້ມູນຖືກແກ້ຈາກອີກເຄື່ອງ. ໂຫຼດລ່າສຸດແລ້ວລອງໃໝ່.',
  ticket_has_active_kitchen_jobs:'ຍັງມີອາຫານບໍ່ທັນເສີບ. ກົດເສີບແລ້ວກ່ອນປິດ Ticket.',
  network:'ຕິດຕໍ່ເຊີບເວີບໍ່ໄດ້. ກວດເຄືອຂ່າຍ.',
+ category_station_unmapped:'ມີເມນູຍັງບໍ່ກຳນົດສະຖານີ. ບັນທຶກໄດ້ ແຕ່ຍັງບໍ່ສົ່ງຄົວ.',
+ station_update_forbidden:'ສະຖານີນີ້ເບິ່ງໄດ້ ແຕ່ບໍ່ມີສິດແກ້.',
+ close_reason_required:'ຍອດຕ່າງ ຫຼືການແກ້ຍອດ ຕ້ອງໃສ່ເຫດຜົນ.',
+ business_day_closed:'ຍອດຂອງມື້ນີ້ປິດແລ້ວ.',
  no_menu:'ບໍ່ພົບເມນູທີ່ຂາຍໄດ້'
 };
 export const friendly=(e)=>messages[e.code]??e.message??'ມີບັນຫາໃນການໃຊ້ງານ';
-export async function call(path,{method='GET',body,org,key,signal}={}){
+export async function call(path,{method='GET',body,org,key,signal,envelope=false}={}){
  const headers={};
  if(org)headers['X-Organization-Id']=org;
  if(key)headers['Idempotency-Key']=key;
@@ -27,7 +31,7 @@ export async function call(path,{method='GET',body,org,key,signal}={}){
  catch {throw new ApiError('network',messages.network,0);}
  let json;try{json=await response.json();}catch{throw new ApiError('invalid_response','Server ບໍ່ໄດ້ສົ່ງຂໍ້ມູນ JSON',response.status);}
  if(!response.ok){throw new ApiError(json?.error?.code??'unknown',json?.error?.message??response.statusText,response.status,json?.requestId);}
- return json.data;
+ return envelope?json:json.data;
 }
 export function micros(v){
  const raw=String(v);

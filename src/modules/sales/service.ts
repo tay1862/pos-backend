@@ -5,6 +5,7 @@ import type { Database } from "../../db";
 import {
   billItems,
   bills,
+  users,
   employees,
   idempotencyKeys,
   kitchenJobItems,
@@ -31,10 +32,13 @@ import { parseJsonBody } from "../../http/validation";
 import { writeAudit } from "../audit/service";
 import { requireLocationAccess, requireOrganizationAccess, type OrganizationAccess } from "../platform/access";
 import { addDecimals, compareDecimals, divideDecimal, multiplyDecimal, subtractDecimal } from "./decimal";
+import { percentDiscount, prorate } from "./tenders";
 import { isPositiveDecimalString } from "./decimal-input";
+import { resolveVatPolicy } from "../catalog/pilot";
+import { appendRegisterEntry, writableRegisterDay } from "../closing/register";
 import { businessDateForTimezone } from "../../domain/business-date";
 
-const decimalString = z.string().refine(isPositiveDecimalString, "Value must be greater than zero");
+const decimalString = z.string().max(21).refine((value) => (value.split(".")[0]?.length ?? 0) <= 14 && isPositiveDecimalString(value), "Must be a positive decimal with up to 14 whole and 6 fractional digits");
 
 const ticketLabel = z.string().trim().min(1).max(120);
 
@@ -61,24 +65,41 @@ const updateTicketSchema = z.object({
 const addOrderItemSchema = z.object({
   variantId: z.string().uuid(),
   priceListId: z.string().uuid().optional(),
-  quantity: decimalString
+  quantity: decimalString,
+  note: z.string().trim().max(500).optional(),
+  modifierOptionIds: z.array(z.string().min(1).max(100)).max(30).optional()
 });
 
-const createBillSchema = z.object({
-  items: z.array(z.object({ orderItemId: z.string().uuid(), quantity: decimalString })).min(1)
+const allocations = z.array(z.object({ orderItemId: z.string().uuid(), quantity: decimalString })).min(1).max(100);
+const discountSchema = z.object({
+  type: z.enum(["AMOUNT", "PERCENT"]),
+  value: decimalString,
+  reason: z.string().trim().min(1).max(500)
 });
+const createBillSchema = z.object({ items: allocations, discount: discountSchema.optional() });
+const splitBillsSchema = z.object({ first: allocations, second: allocations }).strict();
 
-const paymentSchema = z.object({
+const legacyPaymentSchema = z.object({
   method: z.enum(["CASH", "QR", "TRANSFER", "CARD", "OTHER"]),
   amount: decimalString,
-  reference: z.string().optional()
-});
-
+  reference: z.string().trim().max(120).optional(),
+  transferConfirmed: z.boolean().optional()
+}).strict();
+const tender = z.object({ method: z.enum(["CASH", "TRANSFER"]), amount: decimalString }).strict();
+const settlementSchema = z.object({
+  tenders: z.array(tender).max(2),
+  transferConfirmed: z.boolean().optional()
+}).strict().refine((body) => new Set(body.tenders.map((line) => line.method)).size === body.tenders.length, "Tender methods must be distinct");
+const paymentSchema = z.union([settlementSchema, legacyPaymentSchema]);
 const refundSchema = z.object({
   paymentId: z.string().uuid(),
   amount: decimalString,
-  reason: z.string().min(1)
+  reason: z.string().trim().min(1).max(500)
 });
+const confirmedReason = z.object({
+  reason: z.string().trim().min(1).max(500),
+  confirmed: z.literal(true)
+}).strict();
 
 const stateChangeSchema = z.object({
   version: z.number().int().positive()
@@ -184,9 +205,15 @@ export async function getTicket(c: Context<AppBindings>, deps: AppDependencies) 
 
   const [order] = await db.select().from(orders).where(and(eq(orders.organizationId, access.organizationId), eq(orders.ticketId, id))).limit(1);
   const items = order ? await db.select().from(orderItems).where(and(eq(orderItems.organizationId, access.organizationId), eq(orderItems.orderId, order.id))).orderBy(asc(orderItems.createdAt)) : [];
-  const ticketBills = await db.select().from(bills).where(and(eq(bills.organizationId, access.organizationId), eq(bills.ticketId, id))).orderBy(asc(bills.createdAt));
+  const ticketBills = await db.select({
+    bill: bills,
+    settled: sql<boolean>`exists (select 1 from supson_receipt_snapshots s where s.organization_id="bills"."organization_id" and s.bill_id="bills"."id") or
+      ("bills"."status"='ISSUED' and "bills"."total">0 and "bills"."total" <= (select coalesce(sum(p.amount),0) from payments p where p.organization_id="bills"."organization_id" and p.bill_id="bills"."id"))`,
+    refunded: sql<boolean>`exists (select 1 from refunds r join payments p on p.organization_id=r.organization_id and p.id=r.payment_id
+      where p.organization_id="bills"."organization_id" and p.bill_id="bills"."id")`
+  }).from(bills).where(and(eq(bills.organizationId, access.organizationId), eq(bills.ticketId, id))).orderBy(asc(bills.createdAt));
 
-  return c.json({ data: { ticket, order, items, bills: ticketBills } });
+  return c.json({ data: { ticket, order, items, bills: ticketBills.map(({ bill, settled, refunded }) => ({ ...bill, settled, refunded })) } });
 }
 
 export async function updateTicket(c: Context<AppBindings>, deps: AppDependencies) {
@@ -253,7 +280,16 @@ export async function addOrderItem(c: Context<AppBindings>, deps: AppDependencie
       .limit(1);
 
     if (!variantRow) throw new AppError("variant_not_found", "Variant was not found", 404);
+    if (variantRow.product.soldOut) throw new AppError("product_sold_out", "This menu item is sold out", 409);
+    const selectedModifierIds = body.modifierOptionIds ?? [];
+    const modifierSelection = variantRow.product.modifiers.filter((modifier) => selectedModifierIds.includes(modifier.id));
+    if (modifierSelection.length !== selectedModifierIds.length) {
+      throw new AppError("invalid_modifiers", "Choose each modifier once from this menu item", 400);
+    }
 
+    if (body.priceListId && (order.context === "DINE_IN" || order.context === "TAKEAWAY")) {
+      throw new AppError("restaurant_price_list_fixed", "Restaurant orders always use the default menu prices", 400);
+    }
     let selectedPriceListId = body.priceListId;
     if (!selectedPriceListId) {
       const [defaultPriceList] = await tx
@@ -280,6 +316,16 @@ export async function addOrderItem(c: Context<AppBindings>, deps: AppDependencie
 
     const [tax] = price.taxRateId ? await tx.select().from(taxRates).where(and(eq(taxRates.organizationId, access.organizationId), eq(taxRates.id, price.taxRateId), eq(taxRates.active, true))).limit(1) : [];
 
+    const vatPolicy = await resolveVatPolicy(tx as unknown as Database, access.organizationId, ticket.businessDate);
+    const configuredVat = vatPolicy.mode === "INCLUSIVE" || vatPolicy.mode === "EXCLUSIVE";
+    const taxEligible = variantRow.product.taxable;
+    const snapshotRate = !taxEligible || vatPolicy.mode === "NOT_REGISTERED" ? "0"
+      : configuredVat ? vatPolicy.rate ?? "0"
+      : organization.taxEnabled ? tax?.rate ?? "0" : "0";
+    const inclusiveSnapshot = taxEligible && (configuredVat
+      ? vatPolicy.mode === "INCLUSIVE"
+      : vatPolicy.mode === "PENDING" && organization.taxEnabled && (tax?.includedInPrice ?? false));
+
     const [item] = await tx
       .insert(orderItems)
       .values({
@@ -288,13 +334,15 @@ export async function addOrderItem(c: Context<AppBindings>, deps: AppDependencie
         productId: variantRow.product.id,
         variantId: body.variantId,
         quantity: body.quantity,
-        unitPrice: price.price,
-      currency: organization.baseCurrency,
+        unitPrice: addDecimals([price.price, ...modifierSelection.map((modifier) => modifier.price)]),
+        note: body.note || null,
+        modifiers: modifierSelection,
+        currency: organization.baseCurrency,
         productNameSnapshot: variantRow.product.name,
         variantNameSnapshot: variantRow.variant.name,
         taxRateId: price.taxRateId,
-        taxRateSnapshot: tax?.rate ?? "0",
-        taxIncludedInPriceSnapshot: tax?.includedInPrice ?? false
+        taxRateSnapshot: snapshotRate,
+        taxIncludedInPriceSnapshot: inclusiveSnapshot
       })
       .returning();
 
@@ -306,94 +354,143 @@ export async function addOrderItem(c: Context<AppBindings>, deps: AppDependencie
   return c.json({ data: created }, 201);
 }
 
+type WriteTx = Parameters<Parameters<Database["transaction"]>[0]>[0];
+type Allocation = z.infer<typeof allocations>;
+type Discount = z.infer<typeof discountSchema>;
+
 export async function createBill(c: Context<AppBindings>, deps: AppDependencies) {
   const db = requireDb(deps);
   const access = await requireOrganizationAccess(c, db, "payments.create");
   const orderId = readId(c);
   const body = await parseJsonBody(c, createBillSchema);
-  const billItemIds = body.items.map((item) => item.orderItemId);
-  if (new Set(billItemIds).size !== billItemIds.length) throw new AppError("duplicate_bill_items", "An order item may appear only once per bill", 400);
   await requireOrderLocation(db, access, orderId);
-  const idempotencyScope = `bill.create:${orderId}`;
-  const idempotency = await readIdempotency(c, db, access, idempotencyScope, { orderId, body });
+  const idempotency = await readIdempotency(c, db, access, `bill.create:${orderId}`, body);
   if (idempotency.replay) return c.json(idempotency.replay.body, idempotency.replay.status as 200);
-
   const created = await db.transaction(async (tx) => {
     await reserveIdempotency(tx, access, idempotency);
-    const [order] = await tx.select().from(orders).where(and(eq(orders.organizationId, access.organizationId), eq(orders.id, orderId), eq(orders.status, "OPEN"))).limit(1);
-    if (!order) throw new AppError("order_not_found", "Open order was not found", 404);
-
-    await lockAggregate(tx, `ticket:${access.organizationId}:${order.ticketId}`);
-    const [ticket] = await tx.select().from(tickets).where(and(eq(tickets.organizationId, access.organizationId), eq(tickets.id, order.ticketId), eq(tickets.status, "OPEN"))).limit(1);
-    if (!ticket) throw new AppError("ticket_not_found", "Open ticket was not found", 404);
-    await requireLocationAccess(tx as unknown as Database, access, ticket.locationId);
-    const [organization] = await tx.select({ baseCurrency: organizations.baseCurrency, taxEnabled: organizations.taxEnabled }).from(organizations).where(eq(organizations.id, access.organizationId)).limit(1);
-    if (!organization) throw new AppError("organization_not_found", "Organization was not found", 404);
-
-    const existingBills = await tx.select().from(bills).where(and(eq(bills.organizationId, access.organizationId), eq(bills.ticketId, ticket.id)));
-    const billNumber = `B-${(existingBills.length + 1).toString().padStart(4, "0")}`;
-
-    let subtotalTotal = "0.000000";
-    let taxTotal = "0.000000";
-    const billItemValues = [];
-
-    for (const allocation of body.items) {
-      const [item] = await tx.select().from(orderItems).where(and(eq(orderItems.organizationId, access.organizationId), eq(orderItems.id, allocation.orderItemId), eq(orderItems.orderId, orderId), eq(orderItems.active, true))).limit(1);
-      if (!item) throw new AppError("order_item_not_found", "Order item was not found", 404);
-
-      const allocated = await allocatedQuantity(tx, access.organizationId, allocation.orderItemId);
-      const remaining = subtractDecimal(item.quantity, allocated);
-      if (compareDecimals(allocation.quantity, remaining) > 0) {
-        throw new AppError("quantity_overallocated", "Bill quantity exceeds remaining order item quantity", 409);
-      }
-
-      const gross = multiplyDecimal(item.unitPrice, allocation.quantity);
-      const taxEnabled = organization.taxEnabled;
-      const tax = taxEnabled && item.taxIncludedInPriceSnapshot
-        ? subtractDecimal(gross, divideDecimal(gross, addDecimals(["1.000000", item.taxRateSnapshot])))
-        : taxEnabled
-          ? multiplyDecimal(gross, item.taxRateSnapshot)
-          : "0.000000";
-      const subtotal = item.taxIncludedInPriceSnapshot && taxEnabled ? subtractDecimal(gross, tax) : gross;
-      const total = item.taxIncludedInPriceSnapshot && taxEnabled ? gross : addDecimals([subtotal, tax]);
-      subtotalTotal = addDecimals([subtotalTotal, subtotal]);
-      taxTotal = addDecimals([taxTotal, tax]);
-
-      billItemValues.push({
-        organizationId: access.organizationId,
-        orderItemId: item.id,
-        quantity: allocation.quantity,
-        unitPrice: item.unitPrice,
-        subtotal,
-        taxTotal: tax,
-        total
-      });
-    }
-
-    const total = addDecimals([subtotalTotal, taxTotal]);
-    const [bill] = await tx
-      .insert(bills)
-      .values({
-        organizationId: access.organizationId,
-        orderId,
-        ticketId: ticket.id,
-        number: billNumber,
-        currency: organization.baseCurrency,
-        subtotal: subtotalTotal,
-        taxTotal,
-        total
-      })
-      .returning();
-
-    if (!bill) throw new AppError("bill_create_failed", "Unable to create bill", 500);
-
-    await tx.insert(billItems).values(billItemValues.map((value) => ({ ...value, billId: bill.id })));
-    await writeAudit(tx, auditInput(c, access, "CREATE", "bill", bill.id));
+    const order = await lockOpenOrder(tx, access, orderId);
+    const bill = await allocateBill(c, tx, access, order, body.items, body.discount);
     await completeIdempotency(tx, access, idempotency, 201, { data: bill });
     return bill;
   });
-
   return c.json({ data: created }, 201);
+}
+
+export async function splitBills(c: Context<AppBindings>, deps: AppDependencies) {
+  const db = requireDb(deps);
+  const access = await requireOrganizationAccess(c, db, "payments.create");
+  const orderId = readId(c);
+  const body = await parseJsonBody(c, splitBillsSchema);
+  await requireOrderLocation(db, access, orderId);
+  const idempotency = await readIdempotency(c, db, access, `bill.split:${orderId}`, body);
+  if (idempotency.replay) return c.json(idempotency.replay.body, idempotency.replay.status as 200);
+  const created = await db.transaction(async (tx) => {
+    await reserveIdempotency(tx, access, idempotency);
+    const order = await lockOpenOrder(tx, access, orderId);
+    const before = await tx.select({ id: bills.id }).from(bills).where(and(eq(bills.organizationId, access.organizationId), eq(bills.ticketId, order.ticketId), ne(bills.status, "VOIDED"))).limit(1);
+    if (before.length) throw new AppError("ticket_already_billed", "Void unpaid existing bills before splitting this ticket", 409);
+    const first = await allocateBill(c, tx, access, order, body.first);
+    const second = await allocateBill(c, tx, access, order, body.second);
+    const items = await tx.select().from(orderItems).where(and(eq(orderItems.organizationId, access.organizationId), eq(orderItems.orderId, orderId), eq(orderItems.active, true)));
+    for (const item of items) {
+      if (compareDecimals(item.quantity, await allocatedQuantity(tx, access.organizationId, item.id)) !== 0) {
+        throw new AppError("split_incomplete", "A two-bill split must allocate all active portions", 409);
+      }
+    }
+    const result = [first, second];
+    await completeIdempotency(tx, access, idempotency, 201, { data: result });
+    return result;
+  });
+  return c.json({ data: created }, 201);
+}
+
+async function lockOpenOrder(tx: WriteTx, access: OrganizationAccess, orderId: string) {
+  const [order] = await tx.select().from(orders).where(and(eq(orders.organizationId, access.organizationId), eq(orders.id, orderId), eq(orders.status, "OPEN"))).limit(1);
+  if (!order) throw new AppError("order_not_found", "Open order was not found", 404);
+  await lockAggregate(tx, `ticket:${access.organizationId}:${order.ticketId}`);
+  await lockAggregate(tx, `order:${access.organizationId}:${order.id}`);
+  const [ticket] = await tx.select().from(tickets).where(and(eq(tickets.organizationId, access.organizationId), eq(tickets.id, order.ticketId), eq(tickets.status, "OPEN"))).limit(1);
+  if (!ticket) throw new AppError("ticket_not_found", "Open ticket was not found", 404);
+  await requireLocationAccess(tx as unknown as Database, access, ticket.locationId);
+  return order;
+}
+
+async function allocateBill(c: Context<AppBindings>, tx: WriteTx, access: OrganizationAccess, order: typeof orders.$inferSelect, allocations: Allocation, discount?: Discount) {
+  if (new Set(allocations.map((line) => line.orderItemId)).size !== allocations.length) {
+    throw new AppError("duplicate_bill_items", "An order item may appear only once per bill", 400);
+  }
+  const [organization] = await tx.select({ baseCurrency: organizations.baseCurrency }).from(organizations).where(eq(organizations.id, access.organizationId)).limit(1);
+  if (!organization) throw new AppError("organization_not_found", "Organization was not found", 404);
+  const existing = await tx.select({ id: bills.id }).from(bills).where(and(eq(bills.organizationId, access.organizationId), eq(bills.ticketId, order.ticketId)));
+  const billNumber = `B-${(existing.length + 1).toString().padStart(4, "0")}`;
+  const lines = [];
+  for (const allocation of allocations) {
+    const [item] = await tx.select().from(orderItems).where(and(eq(orderItems.organizationId, access.organizationId), eq(orderItems.id, allocation.orderItemId), eq(orderItems.orderId, order.id), eq(orderItems.active, true))).limit(1);
+    if (!item) throw new AppError("order_item_not_found", "Order item was not found", 404);
+    const remaining = subtractDecimal(item.quantity, await allocatedQuantity(tx, access.organizationId, item.id));
+    if (compareDecimals(allocation.quantity, remaining) > 0) throw new AppError("quantity_overallocated", "Bill quantity exceeds remaining order item quantity", 409);
+    lines.push({ item, quantity: allocation.quantity, gross: multiplyDecimal(item.unitPrice, allocation.quantity) });
+  }
+  const grossTotal = addDecimals(lines.map((line) => line.gross));
+  if (discount?.type === "PERCENT" && compareDecimals(discount.value, "100") > 0) {
+    throw new AppError("invalid_discount", "Percentage discount may not exceed 100 percent", 400);
+  }
+  const discountTotal = !discount ? "0.000000" : discount.type === "AMOUNT" ? discount.value : percentDiscount(grossTotal, discount.value);
+  if (compareDecimals(discountTotal, grossTotal) > 0) throw new AppError("invalid_discount", "Discount cannot exceed bill amount", 400);
+  let remainingGross = grossTotal;
+  let remainingDiscount = discountTotal;
+  const billItemValues = lines.map(({ item, quantity, gross }, index) => {
+    const share = compareDecimals(remainingGross, "0") <= 0 ? "0.000000"
+      : index === lines.length - 1 ? remainingDiscount
+      : compareDecimals(gross, "0") === 0 ? "0.000000"
+      : prorate(remainingDiscount, gross, remainingGross);
+    remainingGross = subtractDecimal(remainingGross, gross);
+    remainingDiscount = subtractDecimal(remainingDiscount, share);
+    const adjusted = subtractDecimal(gross, share);
+    const tax = item.taxIncludedInPriceSnapshot
+      ? subtractDecimal(adjusted, divideDecimal(adjusted, addDecimals(["1", item.taxRateSnapshot])))
+      : multiplyDecimal(adjusted, item.taxRateSnapshot);
+    const subtotal = item.taxIncludedInPriceSnapshot ? subtractDecimal(adjusted, tax) : adjusted;
+    return {
+      organizationId: access.organizationId, orderItemId: item.id, quantity, unitPrice: item.unitPrice,
+      discountTotal: share, subtotal, taxTotal: tax, total: addDecimals([subtotal, tax])
+    };
+  });
+  const subtotal = addDecimals(billItemValues.map((line) => line.subtotal));
+  const taxTotal = addDecimals(billItemValues.map((line) => line.taxTotal));
+  const [bill] = await tx.insert(bills).values({
+    organizationId: access.organizationId, orderId: order.id, ticketId: order.ticketId, number: billNumber,
+    currency: organization.baseCurrency, subtotal, discountTotal, taxTotal, total: addDecimals([subtotal, taxTotal])
+  }).returning();
+  if (!bill) throw new AppError("bill_create_failed", "Unable to create bill", 500);
+  await tx.insert(billItems).values(billItemValues.map((value) => ({ ...value, billId: bill.id })));
+  await writeAudit(tx, { ...auditInput(c, access, "CREATE", "bill", bill.id), metadata: discount ? { discountTotal, discountReason: discount.reason } : {} });
+  return bill;
+}
+
+
+
+export async function cancelOrderItem(c: Context<AppBindings>, deps: AppDependencies) {
+  const db = requireDb(deps);
+  const access = await requireOrganizationAccess(c, db, "kitchen.cancel");
+  const orderId = readId(c);
+  const itemId = c.req.param("itemId");
+  if (!itemId || !z.string().uuid().safeParse(itemId).success) throw new AppError("validation_failed", "Invalid item ID", 400);
+  const body = await parseJsonBody(c, confirmedReason);
+  const result = await db.transaction(async (tx) => {
+    await lockOpenOrder(tx, access, orderId);
+    const [item] = await tx.select().from(orderItems).where(and(eq(orderItems.organizationId, access.organizationId), eq(orderItems.orderId, orderId), eq(orderItems.id, itemId), eq(orderItems.active, true))).limit(1);
+    if (!item) throw new AppError("order_item_not_found", "Active item was not found", 404);
+    if (compareDecimals(await allocatedQuantity(tx, access.organizationId, itemId), "0") > 0) throw new AppError("item_already_billed", "Cannot cancel a billed item", 409);
+    const [served] = await tx.select({ id: kitchenJobItems.id }).from(kitchenJobItems)
+      .where(and(eq(kitchenJobItems.organizationId, access.organizationId), eq(kitchenJobItems.orderItemId, itemId), eq(kitchenJobItems.status, "SERVED"))).limit(1);
+    if (served) throw new AppError("item_already_served", "Cannot cancel a served portion", 409);
+    await tx.update(kitchenJobItems).set({ status: "CANCELLED", version: sql`${kitchenJobItems.version} + 1`, updatedAt: new Date() }).where(and(eq(kitchenJobItems.organizationId, access.organizationId), eq(kitchenJobItems.orderItemId, itemId), inArray(kitchenJobItems.status, ["QUEUED", "PREPARING", "READY"])));
+    const [updated] = await tx.update(orderItems).set({ active: false, version: sql`${orderItems.version} + 1`, updatedAt: new Date() }).where(and(eq(orderItems.organizationId, access.organizationId), eq(orderItems.id, itemId))).returning();
+    await writeAudit(tx, { ...auditInput(c, access, "UPDATE", "order_item", itemId), metadata: { action: "cancel", reason: body.reason, orderId } });
+    return updated;
+  });
+  return c.json({ data: result });
 }
 
 export async function issueBill(c: Context<AppBindings>, deps: AppDependencies) {
@@ -401,10 +498,8 @@ export async function issueBill(c: Context<AppBindings>, deps: AppDependencies) 
   const access = await requireOrganizationAccess(c, db, "payments.create");
   const id = readId(c);
   const updated = await db.transaction(async (tx) => {
-    await lockAggregate(tx, `bill:${access.organizationId}:${id}`);
-    const [bill] = await tx.select().from(bills).where(and(eq(bills.organizationId, access.organizationId), eq(bills.id, id))).limit(1);
-    if (!bill) throw new AppError("bill_not_found", "Bill was not found", 404);
-    await requireTicketLocation(tx, access, bill.ticketId);
+    const { ticket } = await lockBillAndTicket(tx, access, id);
+    if (ticket.status !== "OPEN") throw new AppError("ticket_not_open", "Ticket is not open", 409);
     const [result] = await tx.update(bills).set({ status: "ISSUED", issuedAt: new Date(), version: sql`${bills.version} + 1` }).where(and(eq(bills.organizationId, access.organizationId), eq(bills.id, id), eq(bills.status, "DRAFT"))).returning();
     return result;
   });
@@ -419,12 +514,12 @@ export async function voidBill(c: Context<AppBindings>, deps: AppDependencies) {
   const access = await requireOrganizationAccess(c, db, "bills.void");
   const id = readId(c);
   const updated = await db.transaction(async (tx) => {
-    await lockAggregate(tx, `bill:${access.organizationId}:${id}`);
-    const [bill] = await tx.select().from(bills).where(and(eq(bills.organizationId, access.organizationId), eq(bills.id, id))).limit(1);
-    if (!bill) throw new AppError("bill_not_found", "Bill was not found", 404);
-    await requireTicketLocation(tx, access, bill.ticketId);
-    const paid = await paidAmount(tx, access.organizationId, id);
-    if (compareDecimals(paid, "0.000000") > 0) throw new AppError("bill_has_payments", "Paid bills must be refunded instead of voided", 409);
+    const { ticket } = await lockBillAndTicket(tx, access, id);
+    if (ticket.status !== "OPEN") throw new AppError("ticket_not_open", "Ticket is not open", 409);
+    const paid = await capturedAmount(tx, access.organizationId, id);
+    if (compareDecimals(paid, "0.000000") > 0 || await billHasReceipt(tx, access.organizationId, id)) {
+      throw new AppError("bill_has_payments", "Settled bills cannot be voided", 409);
+    }
     const [result] = await tx.update(bills).set({ status: "VOIDED", voidedAt: new Date(), version: sql`${bills.version} + 1` }).where(and(eq(bills.organizationId, access.organizationId), eq(bills.id, id), ne(bills.status, "VOIDED"))).returning();
     return result;
   });
@@ -440,84 +535,186 @@ export async function createPayment(c: Context<AppBindings>, deps: AppDependenci
   const billId = readId(c);
   const body = await parseJsonBody(c, paymentSchema);
   await requireBillLocation(db, access, billId);
-  const idempotencyScope = `payment.create:${billId}`;
-  const idempotency = await readIdempotency(c, db, access, idempotencyScope, { billId, body });
+  const idempotency = await readIdempotency(c, db, access, `payment.create:${billId}`, body);
   if (idempotency.replay) return c.json(idempotency.replay.body, idempotency.replay.status as 200);
 
-  const created = await db.transaction(async (tx) => {
+  const result = await db.transaction(async (tx) => {
     await reserveIdempotency(tx, access, idempotency);
-    await lockAggregate(tx, `bill:${access.organizationId}:${billId}`);
-    const [bill] = await tx.select().from(bills).where(and(eq(bills.organizationId, access.organizationId), eq(bills.id, billId), eq(bills.status, "ISSUED"))).limit(1);
-    if (!bill) throw new AppError("bill_not_found", "Issued bill was not found", 404);
-    await requireTicketLocation(tx, access, bill.ticketId);
+    const { bill, ticket, location } = await lockBillAndTicket(tx, access, billId);
+    if (bill.status !== "ISSUED" || ticket.status !== "OPEN") throw new AppError("bill_not_payable", "Only an issued bill on an open ticket can be paid", 409);
+    const scope = { organizationId: access.organizationId, locationId: ticket.locationId };
+    const businessDate = await writableRegisterDay(tx, scope, location.timezone);
+    if (deps.config.NODE_ENV === "production" && (await resolveVatPolicy(tx, access.organizationId, businessDate)).mode === "PENDING") {
+      throw new AppError("vat_pending", "The owner must confirm VAT settings before accepting live payments", 409);
+    }
+    const [previous] = await tx.execute<{ billId: string }>(sql`select bill_id as "billId" from supson_receipt_snapshots where organization_id=${access.organizationId} and bill_id=${billId}`);
+    if (previous) throw new AppError("bill_already_settled", "This bill is already settled", 409);
 
-    const paid = await paidAmount(tx, access.organizationId, billId);
-    const remaining = subtractDecimal(bill.total, paid);
-    if (compareDecimals(body.amount, remaining) > 0) throw new AppError("payment_exceeds_due", "Payment exceeds remaining bill total", 409);
-
-    const [payment] = await tx
-      .insert(payments)
-      .values({
-        organizationId: access.organizationId,
-        billId,
-        method: body.method,
-        amount: body.amount,
-        currency: bill.currency,
-        reference: body.reference,
-        confirmedByUserId: access.actor.userId
-      })
-      .returning();
-
-    await writeAudit(tx, auditInput(c, access, "CREATE", "payment", payment?.id));
-    await completeIdempotency(tx, access, idempotency, 201, { data: payment });
-    return payment;
+    const modern = "tenders" in body;
+    const lines = modern ? body.tenders : [{ method: body.method, amount: body.amount, reference: body.reference }];
+    if (lines.some((line) => line.method !== "CASH" && line.method !== "TRANSFER")) throw new AppError("unsupported_tender", "Use cash, transfer or both", 400);
+    if (lines.some((line) => line.method === "TRANSFER") && body.transferConfirmed !== true) {
+      throw new AppError("transfer_not_confirmed", "Confirm that the bank transfer arrived before settling", 400);
+    }
+    const prior = await capturedAmount(tx, access.organizationId, billId);
+    if (compareDecimals(prior, "0") > 0 && compareDecimals(prior, bill.total) >= 0) throw new AppError("bill_already_settled", "This bill is already settled", 409);
+    const remaining = subtractDecimal(bill.total, prior);
+    const amount = addDecimals(lines.map((line) => line.amount));
+    if (compareDecimals(amount, remaining) !== 0) {
+      throw new AppError("payment_total_mismatch", "The tender amounts must add up to the remaining balance", 409);
+    }
+    const captured = lines.length === 0 ? [] : await tx.insert(payments).values(lines.map((line) => ({
+      organizationId: access.organizationId,
+      billId,
+      method: line.method,
+      amount: line.amount,
+      currency: bill.currency,
+      reference: "reference" in line && typeof line.reference === "string" ? line.reference : null,
+      confirmedByUserId: access.actor.userId
+    }))).returning();
+    for (const line of captured) await writeAudit(tx, auditInput(c, access, "CREATE", "payment", line.id));
+    const newReceipt = await buildReceipt(tx, access, bill, ticket, location, businessDate);
+    await tx.execute(sql`
+      insert into supson_receipt_snapshots (bill_id,organization_id,location_id,business_date,snapshot)
+      values (${billId},${scope.organizationId},${scope.locationId},${businessDate},${JSON.stringify(newReceipt)}::jsonb)
+    `);
+    await appendRegisterEntry(tx, scope, businessDate, "PAYMENT", access.actor.userId, {
+      referenceId: billId, amount,
+      payload: { tenders: lines.map(({ method, amount: lineAmount }) => ({ method, amount: lineAmount })) }
+    });
+    const data = modern ? { payments: captured, receipt: newReceipt } : captured[0];
+    await completeIdempotency(tx, access, idempotency, 201, { data });
+    return data;
   });
+  return c.json({ data: result }, 201);
+}
 
-  return c.json({ data: created }, 201);
+export async function refundBill(c: Context<AppBindings>, deps: AppDependencies) {
+  const db = requireDb(deps);
+  const access = await requireOrganizationAccess(c, db, "refunds.create");
+  const billId = readId(c);
+  const body = await parseJsonBody(c, confirmedReason);
+  const result = await postFullRefund(c, db, access, billId, body.reason);
+  if ("replay" in result) return c.json(result.replay.body, result.replay.status as 200);
+  return c.json({ data: result.data }, 201);
 }
 
 export async function createRefund(c: Context<AppBindings>, deps: AppDependencies) {
+  // Preserve the old endpoint for callers refunding one completely paid, single-tender bill.
+  // Do not expose a second path for partial refunds or individual mixed-tender lines.
   const db = requireDb(deps);
   const access = await requireOrganizationAccess(c, db, "refunds.create");
   const body = await parseJsonBody(c, refundSchema);
-  const [currentPayment] = await db.select({ billId: payments.billId }).from(payments)
-    .where(and(eq(payments.organizationId, access.organizationId), eq(payments.id, body.paymentId))).limit(1);
-  if (!currentPayment) throw new AppError("payment_not_found", "Payment was not found", 404);
-  await requireBillLocation(db, access, currentPayment.billId);
-  const idempotency = await readIdempotency(c, db, access, "refund.create", body);
-  if (idempotency.replay) return c.json(idempotency.replay.body, idempotency.replay.status as 200);
+  const [payment] = await db.select({ billId: payments.billId }).from(payments).where(and(eq(payments.organizationId, access.organizationId), eq(payments.id, body.paymentId))).limit(1);
+  if (!payment) throw new AppError("payment_not_found", "Payment was not found", 404);
+  const result = await postFullRefund(c, db, access, payment.billId, body.reason, body);
+  if ("replay" in result) return c.json(result.replay.body, result.replay.status as 200);
+  return c.json({ data: result.data }, 201);
+}
 
-  const created = await db.transaction(async (tx) => {
+async function postFullRefund(c: Context<AppBindings>, db: Database, access: OrganizationAccess, billId: string, reason: string, legacy?: { paymentId: string; amount: string }) {
+  await requireBillLocation(db, access, billId);
+  const idempotency = await readIdempotency(c, db, access, `refund.full:${billId}`, { reason, legacy });
+  if (idempotency.replay) return { replay: idempotency.replay } as const;
+  return db.transaction(async (tx) => {
     await reserveIdempotency(tx, access, idempotency);
-    const [payment] = await tx.select().from(payments).where(and(eq(payments.organizationId, access.organizationId), eq(payments.id, body.paymentId))).limit(1);
-    if (!payment) throw new AppError("payment_not_found", "Payment was not found", 404);
-    const [bill] = await tx.select().from(bills).where(and(eq(bills.organizationId, access.organizationId), eq(bills.id, payment.billId))).limit(1);
-    if (!bill) throw new AppError("bill_not_found", "Payment bill was not found", 404);
-    await requireTicketLocation(tx, access, bill.ticketId);
-    await lockAggregate(tx, `payment:${access.organizationId}:${payment.id}`);
-
-    const refunded = await refundedAmount(tx, access.organizationId, payment.id);
-    const refundable = subtractDecimal(payment.amount, refunded);
-    if (compareDecimals(body.amount, refundable) > 0) throw new AppError("refund_exceeds_payment", "Refund exceeds captured payment", 409);
-
-    const [refund] = await tx
-      .insert(refunds)
-      .values({
-        organizationId: access.organizationId,
-        paymentId: payment.id,
-        amount: body.amount,
-        currency: payment.currency,
-        reason: body.reason,
-        createdByUserId: access.actor.userId
-      })
-      .returning();
-
-    await writeAudit(tx, auditInput(c, access, "CREATE", "refund", refund?.id));
-    await completeIdempotency(tx, access, idempotency, 201, { data: refund });
-    return refund;
+    const { bill, ticket, location } = await lockBillAndTicket(tx, access, billId);
+    const captured = await tx.select().from(payments).where(and(eq(payments.organizationId, access.organizationId), eq(payments.billId, billId)));
+    if (legacy && (captured.length !== 1 || captured[0]?.id !== legacy.paymentId || compareDecimals(legacy.amount, bill.total) !== 0)) {
+      throw new AppError("full_refund_required", "Only a complete bill refund is supported", 409);
+    }
+    if (bill.status !== "ISSUED" || !captured.length || compareDecimals(addDecimals(captured.map((line) => line.amount)), bill.total) !== 0) {
+      throw new AppError("bill_not_refundable", "Only a fully paid bill can be refunded", 409);
+    }
+    for (const line of captured) {
+      if (compareDecimals(await refundedAmount(tx, access.organizationId, line.id), "0") > 0) {
+        throw new AppError("bill_already_refunded", "A refund has already been recorded for this bill", 409);
+      }
+    }
+    const scope = { organizationId: access.organizationId, locationId: ticket.locationId };
+    const businessDate = await writableRegisterDay(tx, scope, location.timezone);
+    const returned = await tx.insert(refunds).values(captured.map((payment) => ({
+      organizationId: access.organizationId,
+      paymentId: payment.id,
+      amount: payment.amount,
+      currency: payment.currency,
+      reason,
+      createdByUserId: access.actor.userId
+    }))).returning();
+    for (const line of returned) await writeAudit(tx, { ...auditInput(c, access, "CREATE", "refund", line.id), metadata: { billId, reason } });
+    await appendRegisterEntry(tx, scope, businessDate, "REFUND", access.actor.userId, {
+      amount: bill.total, referenceId: bill.id, reason,
+      payload: { tenders: captured.map(({ method, amount }) => ({ method, amount })), refundIds: returned.map(({ id }) => id) }
+    });
+    const data = legacy ? returned[0] : { billId, refunds: returned };
+    await completeIdempotency(tx, access, idempotency, 201, { data });
+    return { data } as const;
   });
+}
 
-  return c.json({ data: created }, 201);
+async function lockBillAndTicket(tx: WriteTx, access: OrganizationAccess, billId: string) {
+  const whereBill = and(eq(bills.organizationId, access.organizationId), eq(bills.id, billId));
+  const [before] = await tx.select({ ticketId: bills.ticketId }).from(bills).where(whereBill).limit(1);
+  if (!before) throw new AppError("bill_not_found", "Bill was not found", 404);
+  await lockAggregate(tx, `ticket:${access.organizationId}:${before.ticketId}`);
+  await lockAggregate(tx, `bill:${access.organizationId}:${billId}`);
+  const [bill] = await tx.select().from(bills).where(whereBill).limit(1);
+  const [ticket] = await tx.select().from(tickets).where(and(eq(tickets.organizationId, access.organizationId), eq(tickets.id, before.ticketId))).limit(1);
+  if (!bill || !ticket) throw new AppError("bill_not_found", "Bill was not found", 404);
+  await requireLocationAccess(tx as unknown as Database, access, ticket.locationId);
+  const [location] = await tx.select().from(locations).where(and(eq(locations.organizationId, access.organizationId), eq(locations.id, ticket.locationId))).limit(1);
+  if (!location) throw new AppError("location_not_found", "Branch was not found", 404);
+  return { bill, ticket, location };
+}
+
+type ReceiptSnapshotRow = { snapshot: Record<string, unknown>; refunded: boolean };
+const receiptRefundedSql = sql`exists (select 1 from refunds r join payments p on p.organization_id=r.organization_id and p.id=r.payment_id where p.organization_id=s.organization_id and p.bill_id=s.bill_id)`;
+
+export async function getReceipt(c: Context<AppBindings>, deps: AppDependencies) {
+  const db = requireDb(deps);
+  const access = await requireOrganizationAccess(c, db, "payments.create");
+  const billId = readId(c);
+  await requireBillLocation(db, access, billId);
+  const [existing] = await db.execute<ReceiptSnapshotRow>(sql`select s.snapshot, ${receiptRefundedSql} as refunded from supson_receipt_snapshots s where s.organization_id=${access.organizationId} and s.bill_id=${billId}`);
+  if (!existing) throw new AppError("receipt_not_found", "This bill has no committed pilot receipt", 404);
+  return c.json({ data: { ...existing.snapshot, refunded: existing.refunded } });
+}
+
+export async function listReceipts(c: Context<AppBindings>, deps: AppDependencies) {
+  const db = requireDb(deps);
+  const access = await requireOrganizationAccess(c, db, "payments.create");
+  const locationId = readId(c);
+  await requireLocationAccess(db, access, locationId);
+  const [location] = await db.select({ timezone: locations.timezone }).from(locations).where(and(eq(locations.organizationId, access.organizationId), eq(locations.id, locationId))).limit(1);
+  if (!location) throw new AppError("location_not_found", "Branch was not found", 404);
+  const date = c.req.query("businessDate") || businessDateForTimezone(location.timezone);
+  if (!z.string().date().safeParse(date).success) throw new AppError("invalid_date", "Expected YYYY-MM-DD", 400);
+  const rows = await db.execute<ReceiptSnapshotRow>(sql`select s.snapshot, ${receiptRefundedSql} as refunded from supson_receipt_snapshots s where s.organization_id=${access.organizationId} and s.location_id=${locationId} and s.business_date=${date} order by s.created_at desc, s.bill_id`);
+  return c.json({ data: rows.map(({ snapshot, refunded }) => ({ ...snapshot, refunded })) });
+}
+
+async function buildReceipt(tx: WriteTx, access: OrganizationAccess, bill: typeof bills.$inferSelect, ticket: typeof tickets.$inferSelect, location: typeof locations.$inferSelect, businessDate: string) {
+  const [organization] = await tx.select({ name: organizations.name, phone: organizations.receiptPhone, logoUrl: organizations.receiptLogoUrl })
+    .from(organizations).where(eq(organizations.id, access.organizationId)).limit(1);
+  const [operator] = await tx.select({ name: users.name }).from(users).where(eq(users.id, access.actor.userId)).limit(1);
+  const items = await tx.select({
+    name: orderItems.productNameSnapshot, variant: orderItems.variantNameSnapshot,
+    note: orderItems.note, modifiers: orderItems.modifiers,
+    productId: orderItems.productId, quantity: billItems.quantity,
+    unitPrice: billItems.unitPrice, subtotal: billItems.subtotal, taxTotal: billItems.taxTotal,
+    discountTotal: billItems.discountTotal, total: billItems.total
+  }).from(billItems).innerJoin(orderItems, and(eq(orderItems.id, billItems.orderItemId), eq(orderItems.organizationId, billItems.organizationId)))
+    .where(and(eq(billItems.organizationId, access.organizationId), eq(billItems.billId, bill.id))).orderBy(asc(orderItems.createdAt), asc(billItems.id));
+  const tenders = await tx.select({ method: payments.method, amount: payments.amount }).from(payments)
+    .where(and(eq(payments.organizationId, access.organizationId), eq(payments.billId, bill.id))).orderBy(asc(payments.method), asc(payments.id));
+  return {
+    billId: bill.id, billNumber: bill.number, ticketId: ticket.id, ticketNumber: ticket.number,
+    ticketLabel: ticket.label, organizationName: organization?.name ?? "",
+    organizationPhone: organization?.phone ?? null, logoUrl: organization?.logoUrl ?? null,
+    locationName: location.name, receivedBy: operator?.name ?? "", paidAt: new Date().toISOString(), businessDate,
+    currency: bill.currency, subtotal: bill.subtotal, taxTotal: bill.taxTotal, discountTotal: bill.discountTotal,
+    total: bill.total, items, tenders
+  };
 }
 
 export async function closeTicket(c: Context<AppBindings>, deps: AppDependencies) {
@@ -538,6 +735,11 @@ export async function closeTicket(c: Context<AppBindings>, deps: AppDependencies
 
     const openDue = await ticketOutstanding(tx, access.organizationId, id);
     if (compareDecimals(openDue, "0.000000") > 0) throw new AppError("ticket_has_due", "Ticket still has unpaid issued bills", 409);
+    const waivedBills = await tx.select({ id: bills.id }).from(bills)
+      .where(and(eq(bills.organizationId, access.organizationId), eq(bills.ticketId, id), eq(bills.status, "ISSUED"), eq(bills.total, "0")));
+    for (const bill of waivedBills) {
+      if (!await billHasReceipt(tx, access.organizationId, bill.id)) throw new AppError("ticket_has_due", "Record the zero-total settlement before closing", 409);
+    }
     const [order] = await tx.select().from(orders).where(and(eq(orders.organizationId, access.organizationId), eq(orders.ticketId, id))).limit(1);
     if (!order) throw new AppError("order_not_found", "Ticket order was not found", 404);
     const activeItems = await tx.select().from(orderItems).where(and(eq(orderItems.organizationId, access.organizationId), eq(orderItems.orderId, order.id), eq(orderItems.active, true)));
@@ -564,7 +766,12 @@ export async function cancelTicket(c: Context<AppBindings>, deps: AppDependencie
     await lockAggregate(tx, `ticket:${access.organizationId}:${id}`);
     await requireTicketLocation(tx, access, id);
     const paid = await ticketPaidAmount(tx, access.organizationId, id);
-    if (compareDecimals(paid, "0.000000") > 0) throw new AppError("ticket_has_payments", "Ticket has payments and cannot be cancelled", 409);
+    const [settled] = await tx.execute<{ id: string }>(sql`
+      select s.bill_id as id from supson_receipt_snapshots s join bills b
+        on b.organization_id=s.organization_id and b.id=s.bill_id
+      where s.organization_id=${access.organizationId} and b.ticket_id=${id} limit 1
+    `);
+    if (settled || compareDecimals(paid, "0.000000") > 0) throw new AppError("ticket_has_payments", "Ticket has settled bills and cannot be cancelled", 409);
     const [activeKitchen] = await tx.select({ id: kitchenJobItems.id }).from(kitchenJobItems).innerJoin(kitchenJobs, eq(kitchenJobs.id, kitchenJobItems.kitchenJobId)).where(and(eq(kitchenJobItems.organizationId, access.organizationId), eq(kitchenJobs.ticketId, id), inArray(kitchenJobItems.status, ["QUEUED", "PREPARING", "READY"]))).limit(1);
     if (activeKitchen) throw new AppError("ticket_has_active_kitchen_jobs", "Ticket has kitchen work that is not complete", 409);
     const [result] = await tx.update(tickets).set({ status: "CANCELLED", cancelledAt: new Date(), version: sql`${tickets.version} + 1` }).where(and(eq(tickets.organizationId, access.organizationId), eq(tickets.id, id), eq(tickets.version, body.version), eq(tickets.status, "OPEN"))).returning();
@@ -586,20 +793,19 @@ async function allocatedQuantity(db: Pick<ReturnType<typeof requireDb>, "select"
   return row?.quantity ?? "0.000000";
 }
 
-async function paidAmount(db: Pick<ReturnType<typeof requireDb>, "select">, organizationId: string, billId: string) {
+async function billHasReceipt(db: Pick<Database, "execute">, organizationId: string, billId: string) {
+  const [receipt] = await db.execute<{ present: number }>(sql`
+    select 1 as present from supson_receipt_snapshots where organization_id=${organizationId} and bill_id=${billId}`);
+  return Boolean(receipt);
+}
+
+async function capturedAmount(db: Pick<ReturnType<typeof requireDb>, "select">, organizationId: string, billId: string) {
   const [paymentRow] = await db
     .select({ amount: sql<string>`coalesce(sum(${payments.amount}), 0)::text` })
     .from(payments)
     .where(and(eq(payments.organizationId, organizationId), eq(payments.billId, billId)))
     .limit(1);
-  const [refundRow] = await db
-    .select({ amount: sql<string>`coalesce(sum(${refunds.amount}), 0)::text` })
-    .from(refunds)
-    .innerJoin(payments, eq(payments.id, refunds.paymentId))
-    .where(and(eq(refunds.organizationId, organizationId), eq(payments.billId, billId)))
-    .limit(1);
-
-  return subtractDecimal(paymentRow?.amount ?? "0.000000", refundRow?.amount ?? "0.000000");
+  return paymentRow?.amount ?? "0.000000";
 }
 
 async function refundedAmount(db: Pick<ReturnType<typeof requireDb>, "select">, organizationId: string, paymentId: string) {
@@ -612,7 +818,7 @@ async function refundedAmount(db: Pick<ReturnType<typeof requireDb>, "select">, 
   return row?.amount ?? "0.000000";
 }
 
-async function readIdempotency(
+export async function readIdempotency(
   c: Context<AppBindings>,
   db: Pick<ReturnType<typeof requireDb>, "select">,
   access: { organizationId: string; actor: { userId: string } },
@@ -644,7 +850,7 @@ async function readIdempotency(
   return { key, requestHash, scope };
 }
 
-async function reserveIdempotency(
+export async function reserveIdempotency(
   db: Pick<ReturnType<typeof requireDb>, "insert">,
   access: { organizationId: string; actor: { userId: string } },
   idempotency: { key: string; requestHash: string; scope: string }
@@ -684,7 +890,7 @@ async function requireTicketLocation(tx: Pick<ReturnType<typeof requireDb>, "sel
   await requireLocationAccess(tx as unknown as Database, access, ticket.locationId);
 }
 
-async function completeIdempotency(
+export async function completeIdempotency(
   db: Pick<ReturnType<typeof requireDb>, "update">,
   access: { organizationId: string; actor: { userId: string } },
   idempotency: { key: string; scope: string },
@@ -701,7 +907,7 @@ async function ticketOutstanding(db: Pick<ReturnType<typeof requireDb>, "select"
   const ticketBills = await db.select().from(bills).where(and(eq(bills.organizationId, organizationId), eq(bills.ticketId, ticketId), eq(bills.status, "ISSUED")));
   const dues = [];
   for (const bill of ticketBills) {
-    dues.push(subtractDecimal(bill.total, await paidAmount(db, organizationId, bill.id)));
+    dues.push(subtractDecimal(bill.total, await capturedAmount(db, organizationId, bill.id)));
   }
 
   return addDecimals(dues);
@@ -711,7 +917,7 @@ async function ticketPaidAmount(db: Pick<ReturnType<typeof requireDb>, "select">
   const ticketBills = await db.select().from(bills).where(and(eq(bills.organizationId, organizationId), eq(bills.ticketId, ticketId)));
   const amounts = [];
   for (const bill of ticketBills) {
-    amounts.push(await paidAmount(db, organizationId, bill.id));
+    amounts.push(await capturedAmount(db, organizationId, bill.id));
   }
 
   return addDecimals(amounts);
@@ -730,7 +936,7 @@ async function ensureExists(
 
 function readId(c: Context<AppBindings>) {
   const id = c.req.param()["id"];
-  if (!id) throw new AppError("validation_failed", "Resource id is required", 400);
+  if (!id || !z.string().uuid().safeParse(id).success) throw new AppError("validation_failed", "Resource ID must be a UUID", 400);
   return id;
 }
 

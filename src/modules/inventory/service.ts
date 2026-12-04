@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { Database } from "../../db";
 import {
   locations,
+  organizations,
   productVariants,
   purchaseOrderItems,
   purchaseOrders,
@@ -169,6 +170,7 @@ export async function createStockCount(c: Context<AppBindings>, deps: AppDepende
   const db = requireDb(deps);
   const access = await requireOrganizationAccess(c, db, "inventory.manage");
   const body = await parseJsonBody(c, stockCountCreateSchema);
+  await requireStockCounting(db, access.organizationId);
   const created = await db.transaction(async (tx) => {
     const [warehouse] = await tx.select().from(warehouses).where(and(eq(warehouses.organizationId, access.organizationId), eq(warehouses.id, body.warehouseId), eq(warehouses.active, true))).limit(1);
     if (!warehouse) throw new AppError("warehouse_not_found", "Warehouse was not found or is inactive", 404);
@@ -199,6 +201,7 @@ export async function postStockCount(c: Context<AppBindings>, deps: AppDependenc
   const access = await requireOrganizationAccess(c, db, "inventory.manage");
   const id = readId(c);
   const body = await parseJsonBody(c, postVersionSchema);
+  await requireStockCounting(db, access.organizationId);
 
   const posted = await db.transaction(async (tx) => {
     await lockAggregate(tx, `stock-count:${access.organizationId}:${id}`);
@@ -442,4 +445,12 @@ function requireDb(deps: AppDependencies) {
 
 async function lockAggregate(tx: { execute: (query: ReturnType<typeof sql>) => Promise<unknown> }, key: string) {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+}
+
+
+async function requireStockCounting(db: Database, organizationId: string) {
+  // Serialize with the owner's or manager's setting change until this request commits.
+  await lockAggregate(db, `pilot-stock-count:${organizationId}`);
+  const [org] = await db.select({ enabled: organizations.stockTrackingEnabled }).from(organizations).where(eq(organizations.id, organizationId));
+  if (!org?.enabled) throw new AppError("stock_counting_disabled", "Enable stock counting before creating or posting a stock count", 409);
 }

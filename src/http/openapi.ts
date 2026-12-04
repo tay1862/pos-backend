@@ -1,9 +1,24 @@
+const organizationParameter = { $ref: "#/components/parameters/OrganizationHeader" };
+const idempotencyParameter = { $ref: "#/components/parameters/IdempotencyKey" };
+function pilotOperation(summary: string, code: string, description: string, pathIds: string[] = [], keyed = false) {
+  return {
+    summary, description,
+    parameters: [
+      organizationParameter,
+      ...pathIds.map((name) => ({ name, in: "path", required: true, schema: { type: "string", format: "uuid" } })),
+      ...(keyed ? [idempotencyParameter] : [])
+    ],
+    responses: { [code]: { description: "Success" }, "403": { description: "Not authorized for this action or branch" },
+      "409": { description: "State or concurrency conflict" } }
+  };
+}
+
 export function openApiDocument() {
   return {
     openapi: "3.1.0",
     info: {
       title: "Ticket-first POS Backend API",
-      version: "0.1.0",
+      version: "0.2.0-pilot",
       description: "Implemented foundation and Ticket-first sales, restaurant, inventory, wholesale and sync APIs. Supson pilot uses the online Ticket, checkout and kitchen flows."
     },
     servers: [{ url: "/api/v1" }],
@@ -64,6 +79,39 @@ export function openApiDocument() {
       "x-concurrency": "Mutable records use version checks; financial, inventory, and kitchen aggregate writes use idempotency keys and transaction locks."
     },
     paths: {
+      "/employees/{id}/assignments": { patch: pilotOperation("Replace employee assignments", "200", "Owner only. Assign multiple roles and allowed branches.", ["id"]) },
+      "/employees/{id}/kitchen-stations": { put: pilotOperation("Set writable kitchen stations for an employee", "200", "Owner only. Assigned stations must belong to the employee's branches.", ["id"]) },
+      "/kitchen-routing": {
+        get: pilotOperation("List category routes", "200", "Provide locationId as a query parameter."),
+        put: pilotOperation("Set a category route", "200", "Body: locationId, categoryId and stationId, or null to remove.")
+      },
+      "/catalog/vat-settings": {
+        get: pilotOperation("Read VAT settings", "200", "An unconfigured policy remains PENDING."),
+        post: pilotOperation("Add effective-dated VAT settings", "201", "Owner only; affects future applicable prices, not posted receipts.")
+      },
+      "/catalog/stock-settings": {
+        get: pilotOperation("Read stock configuration", "200", "Stock setting defaults to disabled."),
+        patch: pilotOperation("Change stock configuration", "200", "Body: enabled boolean. No recipe automation.")
+      },
+      "/catalog/loyverse/preview": { post: pilotOperation("Preview a Loyverse Item List CSV", "200", "No products are changed; the caller receives a token for that exact CSV.") },
+      "/catalog/loyverse/import": { post: pilotOperation("Import a previewed Item List CSV", "201", "Requires the same CSV and its unexpired preview token.") },
+      "/orders/{id}/items/{itemId}/cancel": { post: pilotOperation("Cancel an unpaid order line", "200", "Manager or Owner; supply confirmed: true and a reason.", ["id", "itemId"], true) },
+      "/orders/{id}/bills/split": { post: pilotOperation("Allocate an order to two bills", "201", "Supply first and second allocation lists. Does not resend any dish.", ["id"], true) },
+      "/bills/{id}/receipt": { get: pilotOperation("Get immutable paid receipt", "200", "Reads server-side receipt snapshot.", ["id"]) },
+      "/bills/{id}/refund": { post: pilotOperation("Record full-bill refund", "201", "Requires reason and confirmation. No bank movement is initiated by this API.", ["id"], true) },
+      "/locations/{id}/receipt-printer": {
+        get: pilotOperation("Check designated receipt printer access", "200", "One manager account may print per branch.", ["id"]),
+        put: pilotOperation("Set designated Manager for receipts", "200", "Owner only. Use null to clear.", ["id"])
+      },
+      "/locations/{id}/receipts": { get: pilotOperation("List paid receipt records", "200", "Manager or Owner scoped to the branch.", ["id"]) },
+      "/locations/{id}/cash-movements": { post: pilotOperation("Record opening float or cash movement", "201", "Records one opening float and reasoned cash deposits or withdrawals.", ["id"], true) },
+      "/locations/{id}/day-close": {
+        get: pilotOperation("Read daily reconciliation", "200", "Provide businessDate; cash and bank transfer remain separate.", ["id"]),
+        post: pilotOperation("Confirm daily reconciliation", "201", "Once per branch and business date.", ["id"], true)
+      },
+      "/locations/{id}/day-close/corrections": { post: pilotOperation("Append a daily close correction", "201", "Manager or Owner; preserves the original amounts.", ["id"], true) },
+      "/locations/{id}/reports": { get: pilotOperation("Read register report", "200", "Branch-scoped register summary.", ["id"]) },
+      "/reports/operations": { get: pilotOperation("Read operations report", "200", "Provide locationId, from and to. Missing cost basis is not treated as zero.") },
       "/health": {
         get: {
           security: [],
@@ -294,7 +342,7 @@ export function openApiDocument() {
             type: "object",
             required: ["status", "version"],
             properties: {
-              status: { type: "string", enum: ["PREPARING", "READY", "SERVED", "CANCELLED"] },
+              status: { type: "string", enum: ["PREPARING", "READY", "SERVED"] },
               version: { type: "integer", minimum: 1 },
               quantity: { type: "string", description: "Optional positive decimal quantity; default moves the full source row." }
             }
@@ -366,9 +414,7 @@ export function openApiDocument() {
     "x-future-ticket-contract": {
       phase: "3-4",
       endpoints: [
-        "POST /tickets/{id}/merge",
-        "POST /tickets/{id}/item-transfers",
-        "GET /bills/{id}/receipt"
+        "POST /tickets/{id}/merge"
       ],
       note: "No table management API, schema, permission, or workflow is part of this system."
     }

@@ -120,6 +120,41 @@
       "when": 1796358308343,
       "tag": "0016_invite_identity_binding",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1796373240000,
+      "tag": "0017_supson_pilot_core",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1796373240001,
+      "tag": "0018_supson_pilot_catalog",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1796373240002,
+      "tag": "0019_supson_pilot_roles_kitchen",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1796373240003,
+      "tag": "0020_supson_pilot_register",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1796373240004,
+      "tag": "0021_supson_receipt_printer",
+      "breakpoints": true
     }
   ]
 }

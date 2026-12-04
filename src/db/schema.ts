@@ -88,6 +88,9 @@ export const organizations = pgTable(
     baseCurrency: varchar("base_currency", { length: 3 }).notNull().default("LAK"),
     timezone: text("timezone").notNull().default("Asia/Vientiane"),
     businessDayStart: text("business_day_start").notNull().default("00:00"),
+    stockTrackingEnabled: boolean("stock_tracking_enabled").notNull().default(false),
+    receiptPhone: text("receipt_phone"),
+    receiptLogoUrl: text("receipt_logo_url"),
     taxEnabled: boolean("tax_enabled").notNull().default(false),
     serviceChargeEnabled: boolean("service_charge_enabled").notNull().default(false),
     version: integer("version").notNull().default(1),
@@ -489,6 +492,8 @@ export const products = pgTable(
     description: text("description"),
     type: productType("type").notNull().default("RETAIL"),
     trackInventory: boolean("track_inventory").notNull().default(false),
+    modifiers: jsonb("modifiers").$type<Array<{ id: string; name: string; price: string }>>().notNull().default([]),
+    soldOut: boolean("sold_out").notNull().default(false),
     taxable: boolean("taxable").notNull().default(false),
     active: boolean("active").notNull().default(true),
     version: integer("version").notNull().default(1),
@@ -689,6 +694,8 @@ export const orderItems = pgTable(
     quantity: numeric("quantity", { precision: 20, scale: 6 }).notNull(),
     unitPrice: numeric("unit_price", { precision: 20, scale: 6 }).notNull(),
     currency: varchar("currency", { length: 3 }).notNull(),
+    note: text("note"),
+    modifiers: jsonb("modifiers").$type<Array<{ id: string; name: string; price: string }>>().notNull().default([]),
     productNameSnapshot: text("product_name_snapshot").notNull(),
     variantNameSnapshot: text("variant_name_snapshot").notNull(),
     taxRateId: uuid("tax_rate_id").references(() => taxRates.id, { onDelete: "set null" }),
@@ -722,6 +729,7 @@ export const bills = pgTable(
     status: billStatus("status").notNull().default("DRAFT"),
     currency: varchar("currency", { length: 3 }).notNull(),
     subtotal: numeric("subtotal", { precision: 20, scale: 6 }).notNull().default("0"),
+    discountTotal: numeric("discount_total", { precision: 20, scale: 6 }).notNull().default("0"),
     taxTotal: numeric("tax_total", { precision: 20, scale: 6 }).notNull().default("0"),
     total: numeric("total", { precision: 20, scale: 6 }).notNull().default("0"),
     issuedAt: timestamp("issued_at", { withTimezone: true }),
@@ -753,6 +761,7 @@ export const billItems = pgTable(
     quantity: numeric("quantity", { precision: 20, scale: 6 }).notNull(),
     unitPrice: numeric("unit_price", { precision: 20, scale: 6 }).notNull(),
     subtotal: numeric("subtotal", { precision: 20, scale: 6 }).notNull(),
+    discountTotal: numeric("discount_total", { precision: 20, scale: 6 }).notNull().default("0"),
     taxTotal: numeric("tax_total", { precision: 20, scale: 6 }).notNull(),
     total: numeric("total", { precision: 20, scale: 6 }).notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
@@ -825,6 +834,7 @@ export const kitchenStations = pgTable(
   },
   (table) => ({
     orgCodeUnique: uniqueIndex("kitchen_stations_org_location_code_unique").on(table.organizationId, table.locationId, table.code),
+    orgLocationIdUnique: uniqueIndex("kitchen_stations_org_location_id_unique").on(table.organizationId, table.locationId, table.id),
     orgIdUnique: uniqueIndex("kitchen_stations_org_id_unique").on(table.organizationId, table.id)
   })
 );

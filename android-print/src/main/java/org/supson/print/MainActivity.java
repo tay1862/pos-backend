@@ -27,6 +27,7 @@ import android.text.TextPaint;
 import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
+import android.widget.ImageView;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
@@ -66,6 +67,7 @@ public final class MainActivity extends Activity {
     private volatile BluetoothSocket activeSocket;
     private SharedPreferences preferences;
     private TextView preview;
+    private ImageView previewLogo;
     private TextView selected;
     private TextView notice;
     private Button print;
@@ -77,7 +79,9 @@ public final class MainActivity extends Activity {
     private Button choose;
     private BluetoothDevice printer;
     private String body;
+    private ReceiptText.Logo draftLogo;
     private boolean sampleMode;
+    private long draftRevision;
     private String pendingCutCheck;
 
     @Override public void onCreate(Bundle state) {
@@ -105,7 +109,13 @@ public final class MainActivity extends Activity {
         cutVerified = button(root, "ຢືນຢັນຜົນຕັດ / Confirm paper cut test", MINT, this::confirmPhysicalCut);
         refreshProfile();
         paste = button(root, "ວາງໃບບິນ / Paste copied receipt", SKY, this::pasteReceipt);
-        sample = button(root, "ໃບທົດລອງ / Load test receipt", SKY, () -> setDraft(SAMPLE, true));
+        sample = button(root, "ໃບທົດລອງ / Load test receipt", SKY, () -> setDraft(SAMPLE, true, null));
+        previewLogo = new ImageView(this);
+        previewLogo.setAdjustViewBounds(true);
+        previewLogo.setMaxWidth(dp(192));
+        previewLogo.setContentDescription("Receipt logo");
+        previewLogo.setVisibility(View.GONE);
+        add(root, previewLogo);
         preview = label("Share a receipt from Supson POS or load a test receipt.", 17);
         preview.setPadding(dp(14), dp(12), dp(14), dp(12));
         preview.setBackground(panel(Color.WHITE));
@@ -154,23 +164,52 @@ public final class MainActivity extends Activity {
 
     private void readDraft(CharSequence text) {
         if (active.get()) { setNotice("A receipt is being sent. Share the next one after checking the paper.", true); return; }
-        try { setDraft(ReceiptText.parse(text), false); }
+        try {
+            ReceiptText.Envelope receipt = ReceiptText.parseEnvelope(text);
+            setDraft(receipt.printText(), false, receipt.logo);
+        }
         catch (IllegalArgumentException e) {
+            draftRevision++;
             body = null;
             sampleMode = false;
+            updateLogo(null);
             preview.setText("No valid receipt loaded.");
             setNotice(e.getMessage(), true);
             updateUi();
         }
     }
 
-    private void setDraft(String receipt, boolean test) {
+    private void setDraft(String receipt, boolean test, ReceiptText.Logo logo) {
         if (active.get()) return;
+        draftRevision++;
         body = receipt;
         sampleMode = test;
+        updateLogo(logo);
         preview.setText(body);
         setNotice("ກວດໃບບິນກ່ອນພິມ / Review the preview before printing.", false);
         updateUi();
+    }
+
+    private void updateLogo(ReceiptText.Logo logo) {
+        draftLogo = logo;
+        if (logo == null) {
+            previewLogo.setImageDrawable(null);
+            previewLogo.setVisibility(View.GONE);
+        } else {
+            previewLogo.setImageBitmap(logoBitmap(logo));
+            previewLogo.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private static Bitmap logoBitmap(ReceiptText.Logo logo) {
+        int width = ReceiptText.LOGO_WIDTH;
+        int[] pixels = new int[width * logo.height];
+        for (int y = 0; y < logo.height; y++) {
+            for (int x = 0; x < width; x++) {
+                pixels[y * width + x] = logo.isBlack(x, y) ? Color.BLACK : Color.WHITE;
+            }
+        }
+        return Bitmap.createBitmap(pixels, width, logo.height, Bitmap.Config.ARGB_8888);
     }
 
     private boolean hasConnect() {
@@ -358,6 +397,8 @@ public final class MainActivity extends Activity {
             String msg = repeated ? "This receipt was already attempted on this device. Check the paper first. Print a duplicate only if you intend to."
                 : "Send the shown receipt to " + displayName(printer) + "? Check that the printer is ready.";
             final String draft = repeated ? "ສຳເນົາ / DUPLICATE\n" + body : body;
+            final long checkedRevision = draftRevision;
+            final ReceiptText.Logo logo = draftLogo;
             final BluetoothDevice output = printer;
             final boolean isTest = sampleMode;
             final PrinterProfile profile = profile(output);
@@ -368,12 +409,20 @@ public final class MainActivity extends Activity {
                 .setMessage(msg + (willCut ? "\nRequests one partial cut." : "\nFeeds paper only, no auto cut."))
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton(repeated ? "Print duplicate" : "Print",
-                    (d, w) -> send(output, profile, feed, verified, draft, hash, isTest)).show();
+                    (d, w) -> {
+                        if (checkedRevision != draftRevision || !output.equals(printer)
+                            || profile != profile(printer) || feed != cutFeed(printer)
+                            || verified != isCutVerified(printer, profile, feed)) {
+                            setNotice("Receipt or printer changed. Review the current preview and confirm again.", true);
+                            return;
+                        }
+                        send(output, profile, feed, verified, draft, hash, isTest, logo);
+                    }).show();
         } catch (SecurityException e) { setNotice("Bluetooth permission was denied or revoked.", true); }
     }
 
     private void send(BluetoothDevice device, PrinterProfile profile, int feed,
-                      boolean verified, String text, String hash, boolean isTest) {
+                      boolean verified, String text, String hash, boolean isTest, ReceiptText.Logo logo) {
         if (!active.compareAndSet(false, true)) return;
         final int dots = profile.dots;
         if (isTest) pendingCutCheck = null;
@@ -387,7 +436,7 @@ public final class MainActivity extends Activity {
             ScheduledFuture<?> timeout = null;
             AtomicBoolean expired = new AtomicBoolean();
             try {
-                image = render(text, dots);
+                image = render(text, dots, logo);
                 BluetoothSocket socket = device.createRfcommSocketToServiceRecord(SPP);
                 activeSocket = socket;
                 try (BluetoothSocket connection = socket) {
@@ -462,7 +511,7 @@ public final class MainActivity extends Activity {
         return edit.commit();
     }
 
-    private static Bitmap render(String text, int width) {
+    private static Bitmap render(String text, int width, ReceiptText.Logo logo) {
         TextPaint paint = new TextPaint(TextPaint.ANTI_ALIAS_FLAG);
         paint.setColor(Color.BLACK);
         paint.setTextSize(width == 384 ? 24f : 27f);
@@ -474,12 +523,21 @@ public final class MainActivity extends Activity {
             .setLineSpacing(4f, 1f).setIncludePad(true);
         if (Build.VERSION.SDK_INT >= 28) layoutBuilder.setUseLineSpacingFromFallbacks(true);
         StaticLayout layout = layoutBuilder.build();
-        int height = layout.getHeight() + inset * 2;
+        int logoSpace = logo == null ? 0 : logo.height + inset;
+        int height = layout.getHeight() + inset * 2 + logoSpace;
         if (height > EscPos.MAX_RECEIPT_HEIGHT) throw new IllegalArgumentException("Receipt too tall");
         Bitmap image = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(image);
         canvas.drawColor(Color.WHITE);
-        canvas.translate(inset, inset);
+        if (logo != null) {
+            Bitmap mark = logoBitmap(logo);
+            try {
+                canvas.drawBitmap(mark, (width - ReceiptText.LOGO_WIDTH) / 2f, inset, null);
+            } finally {
+                mark.recycle();
+            }
+        }
+        canvas.translate(inset, inset + logoSpace);
         layout.draw(canvas);
         return image;
     }

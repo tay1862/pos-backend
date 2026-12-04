@@ -3,11 +3,14 @@
 ## Supson POS pilot
 
 On the pilot branch, the responsive Supson POS web app is served at `/pos/`.
-It uses free-text Open Tickets, not a floor map. Waiter, kitchen and cashier
+It uses free-text Open Tickets, not a floor map. Waiter, station kitchen and Manager
 views share the same backend. iPhone runs the web app; a separately built native
-Android companion is for the designated cashier's Bluetooth printer.
+Android companion is for the designated Manager printer. There is no separate
+Cashier role in Pilot V2. The Owner must assign the correct duties to legacy staff.
 
-Start with the [pilot runbook](docs/SUPSON_PILOT_RUNBOOK.md), the
+For this revision, start with the [Pilot V2 acceptance checklist](docs/SUPSON_PILOT_V2_ACCEPTANCE.md)
+and [role/kitchen setup](docs/SUPSON_PILOT_ROLES_KDS.md). Historical V1 material:
+[pilot runbook](docs/SUPSON_PILOT_RUNBOOK.md), the
 [backend control changes](docs/SUPSON_PILOT_BACKEND.md), and the
 [Android setup and compatibility notes](android-print/README.md).
 See the [test evidence and outstanding release gates](docs/SUPSON_PILOT_EVIDENCE.md).

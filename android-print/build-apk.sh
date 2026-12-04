@@ -27,7 +27,7 @@ else
 fi
 "$BUILD_TOOLS/aapt2" compile --dir src/main/res -o "$tmp/resources.zip"
 "$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest src/main/AndroidManifest.xml \
-  --version-code 2 --version-name 0.2.0-pilot -o "$tmp/unsigned.apk" "$tmp/resources.zip"
+  --version-code 3 --version-name 0.3.0-pilot -o "$tmp/unsigned.apk" "$tmp/resources.zip"
 (cd "$tmp/classes" && zip -qr "$tmp/classes.jar" .)
 "$BUILD_TOOLS/d8" --min-api 26 --lib "$ANDROID_JAR" --output "$tmp/dex" "$tmp/classes.jar"
 (cd "$tmp/dex" && zip -q -u "$tmp/unsigned.apk" ./*.dex)

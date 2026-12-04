@@ -1,10 +1,10 @@
-import { and, eq, inArray } from "drizzle-orm";
-import { employeeLocations, employeeRoles, employees, organizationMemberships, rolePermissions } from "../../db/schema";
+import { and, eq, inArray, notInArray, or } from "drizzle-orm";
+import { employeeLocations, employeeRoles, employees, organizationMemberships, rolePermissions, roles } from "../../db/schema";
 import type { Database } from "../../db";
 import type { Context } from "hono";
 import { AppError } from "../../infra/errors";
 import { setRlsContext } from "../../db/rls";
-import { platformPermissions } from "../../domain/permissions";
+import { managerOnlyPermissionCodes, ownerOnlyPermissionCodes, platformPermissions } from "../../domain/permissions";
 import type { AppBindings, AuthActor } from "../../http/context";
 
 export interface OrganizationAccess {
@@ -14,6 +14,13 @@ export interface OrganizationAccess {
   locationIds: string[];
 }
 
+function grantAllowedForStaff() {
+  return and(
+    notInArray(rolePermissions.permissionCode, [...ownerOnlyPermissionCodes]),
+    or(notInArray(rolePermissions.permissionCode, [...managerOnlyPermissionCodes]), eq(roles.name, "Manager"))
+  );
+}
+
 export async function listEffectiveOrganizationPermissions(db: Database, access: OrganizationAccess): Promise<string[]> {
   if (access.isOwner) return [...platformPermissions];
 
@@ -21,7 +28,8 @@ export async function listEffectiveOrganizationPermissions(db: Database, access:
     .from(employees)
     .innerJoin(employeeRoles, and(eq(employeeRoles.organizationId, employees.organizationId), eq(employeeRoles.employeeId, employees.id)))
     .innerJoin(rolePermissions, and(eq(rolePermissions.organizationId, employeeRoles.organizationId), eq(rolePermissions.roleId, employeeRoles.roleId)))
-    .where(and(eq(employees.organizationId, access.organizationId), eq(employees.userId, access.actor.userId), eq(employees.active, true)));
+    .innerJoin(roles, and(eq(roles.organizationId, employeeRoles.organizationId), eq(roles.id, employeeRoles.roleId)))
+    .where(and(eq(employees.organizationId, access.organizationId), eq(employees.userId, access.actor.userId), eq(employees.active, true), grantAllowedForStaff()));
   return granted.map(({ permissionCode }) => permissionCode);
 }
 
@@ -94,6 +102,7 @@ export async function requireOrganizationAccess(
       .from(employees)
       .innerJoin(employeeRoles, eq(employeeRoles.employeeId, employees.id))
       .innerJoin(rolePermissions, eq(rolePermissions.roleId, employeeRoles.roleId))
+      .innerJoin(roles, and(eq(roles.organizationId, employeeRoles.organizationId), eq(roles.id, employeeRoles.roleId)))
       .where(
         and(
           eq(employees.organizationId, organizationId),
@@ -101,6 +110,7 @@ export async function requireOrganizationAccess(
           eq(employees.active, true),
           eq(employeeRoles.organizationId, organizationId),
           eq(rolePermissions.organizationId, organizationId),
+          grantAllowedForStaff(),
           inArray(rolePermissions.permissionCode, typeof permission === "string" ? [permission] : [...permission])
         )
       )

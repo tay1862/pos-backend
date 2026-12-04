@@ -33,5 +33,12 @@ jobs:
           export SUPSON_PILOT_BROWSER=1
           export SUPSON_PLAYWRIGHT_MODULE="$RUNNER_TEMP/supson-browser/node_modules/playwright/index.mjs"
           bash scripts/pilot-postgres.sh
+      - name: Pilot V2 acceptance, finance and catalog on fresh databases
+        run: |
+          export SUPSON_PILOT_V2_BROWSER=1
+          export SUPSON_PLAYWRIGHT_MODULE="$RUNNER_TEMP/supson-browser/node_modules/playwright/index.mjs"
+          bash scripts/pilot-v2-acceptance.sh v2
+          bash scripts/pilot-v2-acceptance.sh finance
+          bash scripts/pilot-v2-acceptance.sh catalog
       - name: Native print encoding tests (no physical printer)
         run: bash android-print/run-tests.sh

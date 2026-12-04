@@ -41,3 +41,50 @@ dialog{border:1px solid var(--line);border-radius:1.6rem;padding:1rem;background
 @media(min-width:760px){.staff-columns{grid-template-columns:minmax(0,1.2fr) minmax(0,1fr)}}
 .shop-setup{margin-top:1rem}
 .receipt-copy{width:100%;border:1px solid var(--line);border-radius:.8rem;padding:.65rem;color:var(--ink);background:var(--white);font:inherit}
+/* Compact service screens without shrinking physical touch targets. */
+.main{display:grid;gap:.6rem}
+.main>.hero{min-height:3.7rem;margin:0;padding:.42rem .75rem;border-radius:1rem}
+.main>.hero h1{font-size:clamp(1.28rem,3.5vw,1.65rem);letter-spacing:normal}
+.main>.hero svg{width:3.4rem}
+.main>.hero small{font-size:.79rem}
+.shell{padding-inline:.72rem}
+.top{padding-block:calc(.35rem + env(safe-area-inset-top)) .38rem;margin-bottom:.55rem}
+.brand{font-size:1rem;gap:.4rem}
+.brand img{height:2.05rem;width:2.05rem}
+.main .toolbar{margin-bottom:.1rem}
+.btn,.icon-btn,.chip,.counter .icon-btn{min-height:44px}
+.icon-btn,.counter .icon-btn{min-width:44px}
+.btn{padding:.25rem .58rem;gap:.29rem;font-size:.9rem}
+.btn.compact{font-size:.77rem}
+.card{padding:.68rem;border-radius:1rem}
+.main .kjob{padding:0}
+.kjob .line .stack{gap:.23rem}
+.nav button{min-height:46px;font-size:.76rem}
+.nav svg{width:1.05rem;height:1.05rem}
+.nav button>span{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.product figure{height:3.55rem}
+.product figure svg{width:3.4rem}
+.product .product-text{padding:.35rem .5rem}
+.product-grid{gap:.4rem}
+.product small{margin-top:.08rem}
+.chips{gap:.32rem;padding-bottom:.35rem}
+.banner{padding:.45rem .62rem;margin:.15rem 0}
+.check-row{display:flex;align-items:center;gap:.44rem;min-height:44px;font-weight:650}
+.check-row input{min-height:unset;width:1.18rem;height:1.18rem;margin:.1rem .2rem;flex-shrink:0;accent-color:#523b74}
+fieldset{min-width:0;border:1px solid var(--line);border-radius:.75rem;padding:.3rem .55rem}
+textarea{font:inherit;color:var(--ink);border:1px solid #d9cbdc;border-radius:.8rem;width:100%;padding:.42rem .58rem;background:#fffdfb;resize:vertical}
+.small-note{font-size:.83rem;color:var(--muted)}
+.metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem}
+.metrics div{padding:.42rem .5rem;background:#f5edfb;border-radius:.64rem}
+.metrics dt{font-size:.78rem;color:var(--muted)}
+.metrics dd{margin:0;font-weight:800;overflow-wrap:anywhere}
+.long-list{max-height:17rem;overflow:auto}
+.inline-form{display:grid!important;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:.4rem;margin-block:.4rem}
+.inline-form>.banner{grid-column:1/-1}
+.inline-form input,.inline-form select{min-width:0;width:100%}
+.inline-form .btn{min-height:48px}
+dialog p+div.wrap,dialog div.metrics+div.wrap{margin-top:.58rem}
+dialog:has(form[data-form=reports]) .inline-form{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media(min-width:650px){.shell{padding-inline:1.1rem}.main>.hero{padding-inline:1rem}.product figure{height:4.25rem}}
+.k-cancelled{background:#fff1ef;color:#662b21}
+.k-cancelled strong{text-decoration:line-through}

@@ -146,15 +146,15 @@ try {
   const login = await app.request("/api/v1/auth/login", {
     method: "POST",
     headers: { "Content-Type": "application/json", Origin: config.APP_ORIGIN },
-    body: JSON.stringify({ email: "cashier@supson-pilot.example", password: "Supson-pilot-test-orders-only" }),
+    body: JSON.stringify({ email: "manager@supson-pilot.example", password: "Supson-pilot-test-orders-only" }),
   });
-  assert.equal(login.status, 200, "Synthetic cashier can authenticate against restored data");
+  assert.equal(login.status, 200, "Synthetic manager can authenticate against restored data");
   const cookie = login.headers.get("Set-Cookie")?.split(";")[0];
-  assert.ok(cookie, "Restored cashier login produces a session cookie");
+  assert.ok(cookie, "Restored manager login produces a session cookie");
   const list = await app.request("/api/v1/tickets?status=CLOSED", {
     headers: { Cookie: cookie, "X-Organization-Id": organizationId },
   });
-  assert.equal(list.status, 200, "Restored cashier retains scoped read access");
+  assert.equal(list.status, 200, "Restored manager retains scoped read access");
   const body = (await list.json()) as { data: { id: string }[] };
   assert.deepEqual(body.data.map(({ id }) => id).sort(), before.tickets.filter((ticket) => ticket.status === "CLOSED").map(({ id }) => id).sort());
 } finally {
@@ -166,5 +166,5 @@ console.log(JSON.stringify({
   database: "two disposable PostgreSQL clusters on loopback",
   archiveBytes: bytes, archiveSha256: checksum, dumpMs, restoreMs,
   totals: after.totals, tendersByMethod: after.tendersByMethod,
-  restoredTickets: after.tickets.length, matchedAuditEvents: after.audit.length, restoredCashierApi: "PASS",
+  restoredTickets: after.tickets.length, matchedAuditEvents: after.audit.length, restoredManagerApi: "PASS",
 }, null, 2));

@@ -39,6 +39,16 @@ const unitCreateSchema = z.object({
 
 const unitUpdateSchema = unitCreateSchema.partial().extend({ version: z.number().int().positive() });
 
+const modifierSchema = z.object({
+  id: z.string().uuid(),
+  name: z.string().trim().min(1).max(100),
+  price: z.string().regex(/^\d{1,14}(?:\.\d{1,6})?$/u)
+}).strict();
+const modifierList = z.array(modifierSchema).max(30).refine((values) => {
+  const ids = values.map(({ id }) => id.toLowerCase());
+  return new Set(ids).size === ids.length;
+}, "Modifier IDs must be unique");
+
 const productCreateSchema = z.object({
   name: z.string().min(1),
   description: z.string().optional(),
@@ -46,6 +56,8 @@ const productCreateSchema = z.object({
   type: z.enum(["RETAIL", "SERVICE", "PREPARED", "RAW_MATERIAL"]).default("RETAIL"),
   trackInventory: z.boolean().default(false),
   taxable: z.boolean().default(false),
+  soldOut: z.boolean().default(false),
+  modifiers: modifierList.default([]),
   active: z.boolean().default(true)
 });
 
@@ -97,14 +109,15 @@ export async function listCategories(c: Context<AppBindings>, deps: AppDependenc
   const access = await requireOrganizationAccess(c, db, "catalog.view");
   const url = new URL(c.req.url);
   const search = url.searchParams.get("search");
+  const { page, limit, offset } = catalogPage(url);
   const rows = await db
     .select()
     .from(catalogCategories)
     .where(search ? and(eq(catalogCategories.organizationId, access.organizationId), ilike(catalogCategories.name, `%${search}%`)) : eq(catalogCategories.organizationId, access.organizationId))
-    .orderBy(asc(catalogCategories.sortOrder), asc(catalogCategories.name))
-    .limit(100);
+    .orderBy(asc(catalogCategories.sortOrder), asc(catalogCategories.name), asc(catalogCategories.id))
+    .limit(limit + 1).offset(offset);
 
-  return c.json({ data: rows });
+  return c.json({ data: rows.slice(0, limit), nextPage: rows.length > limit ? page + 1 : null });
 }
 
 export async function createCategory(c: Context<AppBindings>, deps: AppDependencies) {
@@ -194,14 +207,15 @@ export async function listProducts(c: Context<AppBindings>, deps: AppDependencie
   const access = await requireOrganizationAccess(c, db, "catalog.view");
   const url = new URL(c.req.url);
   const search = url.searchParams.get("search");
+  const { page, limit, offset } = catalogPage(url);
   const rows = await db
     .select()
     .from(products)
     .where(search ? and(eq(products.organizationId, access.organizationId), ilike(products.name, `%${search}%`)) : eq(products.organizationId, access.organizationId))
-    .orderBy(asc(products.name))
-    .limit(100);
+    .orderBy(asc(products.name), asc(products.id))
+    .limit(limit + 1).offset(offset);
 
-  return c.json({ data: rows });
+  return c.json({ data: rows.slice(0, limit), nextPage: rows.length > limit ? page + 1 : null });
 }
 
 export async function createProduct(c: Context<AppBindings>, deps: AppDependencies) {
@@ -224,6 +238,10 @@ export async function updateProduct(c: Context<AppBindings>, deps: AppDependenci
 
   if (body.categoryId) await ensureExists(db, catalogCategories, access.organizationId, body.categoryId, "category_not_found");
 
+  const [before] = await db.select().from(products)
+    .where(and(eq(products.organizationId, access.organizationId), eq(products.id, id), eq(products.version, body.version))).limit(1);
+  if (!before) throw new AppError("version_conflict", "Product was changed by another request", 409);
+
   const [updated] = await db
     .update(products)
     .set({
@@ -233,6 +251,9 @@ export async function updateProduct(c: Context<AppBindings>, deps: AppDependenci
       type: body.type,
       trackInventory: body.trackInventory,
       taxable: body.taxable,
+      soldOut: body.soldOut,
+      modifiers: body.modifiers,
+      updatedAt: new Date(),
       active: body.active,
       version: sql`${products.version} + 1`
     })
@@ -240,7 +261,11 @@ export async function updateProduct(c: Context<AppBindings>, deps: AppDependenci
     .returning();
 
   if (!updated) throw new AppError("version_conflict", "Product was changed by another request", 409);
-  await writeAudit(db, auditInput(c, access, "UPDATE", "product", id));
+  const snapshot = (value: typeof products.$inferSelect) => ({
+    name: value.name, categoryId: value.categoryId, taxable: value.taxable,
+    active: value.active, soldOut: value.soldOut, modifiers: value.modifiers
+  });
+  await writeAudit(db, { ...auditInput(c, access, "UPDATE", "product", id), metadata: { before: snapshot(before), after: snapshot(updated) } });
   return c.json({ data: updated });
 }
 
@@ -249,14 +274,15 @@ export async function listVariants(c: Context<AppBindings>, deps: AppDependencie
   const access = await requireOrganizationAccess(c, db, "catalog.view");
   const url = new URL(c.req.url);
   const productId = url.searchParams.get("productId");
+  const { page, limit, offset } = catalogPage(url);
   const rows = await db
     .select()
     .from(productVariants)
     .where(productId ? and(eq(productVariants.organizationId, access.organizationId), eq(productVariants.productId, productId)) : eq(productVariants.organizationId, access.organizationId))
-    .orderBy(asc(productVariants.name))
-    .limit(100);
+    .orderBy(asc(productVariants.name), asc(productVariants.id))
+    .limit(limit + 1).offset(offset);
 
-  return c.json({ data: rows });
+  return c.json({ data: rows.slice(0, limit), nextPage: rows.length > limit ? page + 1 : null });
 }
 
 export async function createVariant(c: Context<AppBindings>, deps: AppDependencies) {
@@ -391,13 +417,15 @@ export async function listPriceListItems(c: Context<AppBindings>, deps: AppDepen
   const access = await requireOrganizationAccess(c, db, "catalog.view");
   const url = new URL(c.req.url);
   const priceListId = url.searchParams.get("priceListId");
+  const { page, limit, offset } = catalogPage(url);
   const rows = await db
     .select()
     .from(priceListItems)
     .where(priceListId ? and(eq(priceListItems.organizationId, access.organizationId), eq(priceListItems.priceListId, priceListId)) : eq(priceListItems.organizationId, access.organizationId))
-    .limit(100);
+    .orderBy(asc(priceListItems.id))
+    .limit(limit + 1).offset(offset);
 
-  return c.json({ data: rows });
+  return c.json({ data: rows.slice(0, limit), nextPage: rows.length > limit ? page + 1 : null });
 }
 
 export async function createPriceListItem(c: Context<AppBindings>, deps: AppDependencies) {
@@ -423,6 +451,10 @@ export async function updatePriceListItem(c: Context<AppBindings>, deps: AppDepe
   if (body.variantId) await ensureExists(db, productVariants, access.organizationId, body.variantId, "variant_not_found");
   if (body.taxRateId) await ensureExists(db, taxRates, access.organizationId, body.taxRateId, "tax_rate_not_found");
 
+  const [before] = await db.select().from(priceListItems)
+    .where(and(eq(priceListItems.organizationId, access.organizationId), eq(priceListItems.id, id), eq(priceListItems.version, body.version))).limit(1);
+  if (!before) throw new AppError("version_conflict", "Price list item was changed by another request", 409);
+
   const [updated] = await db
     .update(priceListItems)
     .set({
@@ -432,14 +464,27 @@ export async function updatePriceListItem(c: Context<AppBindings>, deps: AppDepe
       price: body.price,
       serviceChargeEligible: body.serviceChargeEligible,
       active: body.active,
+      updatedAt: new Date(),
       version: sql`${priceListItems.version} + 1`
     })
     .where(and(eq(priceListItems.organizationId, access.organizationId), eq(priceListItems.id, id), eq(priceListItems.version, body.version)))
     .returning();
 
   if (!updated) throw new AppError("version_conflict", "Price list item was changed by another request", 409);
-  await writeAudit(db, auditInput(c, access, "UPDATE", "price_list_item", id));
+  const snapshot = (value: typeof priceListItems.$inferSelect) => ({
+    price: value.price, active: value.active, variantId: value.variantId, priceListId: value.priceListId, taxRateId: value.taxRateId
+  });
+  await writeAudit(db, { ...auditInput(c, access, "UPDATE", "price_list_item", id), metadata: { before: snapshot(before), after: snapshot(updated) } });
   return c.json({ data: updated });
+}
+
+function catalogPage(url: URL) {
+  const limit = Number(url.searchParams.get("limit") ?? 100);
+  const page = Number(url.searchParams.get("page") ?? 1);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500 || !Number.isSafeInteger(page) || page < 1 || page > 10_000) {
+    throw new AppError("invalid_catalog_page", "Use a page from 1 to 10,000 and a limit from 1 to 500", 400);
+  }
+  return { page, limit, offset: (page - 1) * limit };
 }
 
 function readId(c: Context<AppBindings>) {
