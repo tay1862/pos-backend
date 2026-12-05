@@ -425,7 +425,12 @@ async function recordPayment(data){
     bill=fresh.status==='DRAFT'?await orgQuery('/bills/'+bill.id+'/issue',{method:'POST'}):fresh;
     run.bill=bill;storeCheckout(run);
    }
-   const result=await orgQuery('/bills/'+bill.id+'/payments',{method:'POST',key:run.payKey,body:run.payment});
+   // Edge staging opens a fresh PostgreSQL connection. Keep the same saved
+   // idempotency key and give this one settlement request time to finish.
+   const result=await orgQuery('/bills/'+bill.id+'/payments',{
+    method:'POST',key:run.payKey,body:run.payment,
+    ...(edgeIdentity?{signal:AbortSignal.timeout(40000)}:{})
+   });
    receipt=result.receipt??await orgQuery('/bills/'+bill.id+'/receipt');
  }else receipt={ticketId:run.id,number:bill.number,label:name(state.detail.ticket),total:bill.total,currency:bill.currency,lines:run.lines,tenders:run.payment.tenders};
  if(!state.demo)await getPrintPermission();
