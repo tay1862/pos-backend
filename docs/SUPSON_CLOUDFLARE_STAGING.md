@@ -21,6 +21,10 @@ This branch adds a separate Cloudflare Workers entry point. It does not replace 
 5. Visit the URL on Safari. After Access signs in the designated admin, use **ຕັ້ງຮ້ານທົດລອງ** to initialize an empty staging database with a dummy restaurant. Use the secure app form, not chat, for the bootstrap value. Staff have both Access allowlisting and their separate Supson role. Cloudflare Access login is required for every Worker request, and an existing Supson session must belong to the same verified email. Bun/password deployments remain unchanged.
 6. From an authenticated browser, check `/api/v1/ready`, an Owner invitation and a second employee, two-device KDS, synthetic payments, no duplicate receipt, and mobile Safari installation. Check uninvited access fails. Check Workers metrics for failed invocations and Free-plan CPU limits. Keep the staging badge present and no real menu, payment, or customer information until the live decision.
 
+## Git-connected builds
+
+On the separate Worker, use `work/supson-workers-staging` as the Git production branch (this controls only the staging Worker), disable preview builds, and set build-only variables `BUN_VERSION=1.4.5` and `NODE_VERSION=22`. Leave the optional build command blank. Set the deploy command to `bunx wrangler@4.129.0 deploy --keep-vars` so that the four plain runtime values configured in the dashboard are retained. The regular `bun run build` command builds the separate Bun server, not the Worker. Keep all traffic behind Access while wiring up a disposable database.
+
 ## Reproduce locally
 
 ```sh
